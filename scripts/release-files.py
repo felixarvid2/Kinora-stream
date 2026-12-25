@@ -1,31 +1,6 @@
 #!/usr/bin/env python3
-"""The files of a release: those a green CI run made and tested, not new ones.
-
-    scripts/release-files.py run      v0.1.0
-    scripts/release-files.py sign     v0.1.0 <folder>
-    scripts/release-files.py assemble v0.1.0 <folder>
-    scripts/release-files.py prepare  v0.1.0 <CI run> <release.jks>
-
-release.yml runs the first three, each in a job of its own:
-
-`run` finds the CI run to release: green, and of this very code.
-
-`sign` is the only one with the key of the Android app, in the secrets
-ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD. It signs that run's
-packages and writes `files.json` (the run, its commit, every file and its
-SHA-256) and the signature of each Android package, which is public: anyone
-can take it out of the package.
-
-`assemble` fetches the same packages, puts the signatures of
-docs/releases/<tag>/ in and stops unless every file is the one in
-`files.json`, the run was green, and nothing but documents has changed since
-its commit.
-
-`prepare` is `sign` by hand, where the key is a file: it writes to
-docs/releases/<tag>/ and reads the password from the file that
-KINORA_KEY_PASSWORD_FILE names.
-
-All need `gh`. See docs/RELEASING.md.
+"""Sign Android packages offline and reassemble checked release assets on GitHub.
+Only the public APK signing blocks and SHA-256 manifest go into the repository.
 """
 import base64
 import binascii
@@ -40,27 +15,26 @@ import tempfile
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-REPO = os.environ.get("GITHUB_REPOSITORY", "felixarvid2/Kinora")
+REPO = os.environ.get("GITHUB_REPOSITORY", "felixarvid2/Kinora-stream")
 # The same tools everywhere, so that they make the same bytes.
 BUILD_TOOLS = "36.1.0"
-SIGNER = "606476dc2025c3722940dc0eecc729761c7bf2528710977a66c52076d576c2e7"
+SIGNER = "b3e1a0b4a3454e0fb5f73ad4f1bfeaacbf97393d16e783830594e66cc6182426"
 # Android reads the packages' signatures as v2 and v3, in a block of their own.
 BLOCK = b"APK Sig Block 42"
 # GitHub often has no Mac to lend, and there is no package for macOS.
 NOT_NEEDED = ("windows-macos (macos-latest)",)
 # What may change between the run and the release.
-DOCUMENTS = (":(exclude)docs", ":(exclude,glob)*.md", ":(exclude).github/workflows/release.yml", ":(exclude)scripts/release-files.py")
+DOCUMENTS = (":(exclude)docs", ":(exclude,glob)*.md", ":(exclude).github/workflows/release.yml", ":(exclude)scripts/release-files.py", ":(exclude)scripts/stream-deb.sh")
 
 
 def files(version):
     """Name in the release -> artifact of the run, and whether it is signed here."""
     return {
-        f"Kinora_{version}_android-arm64.apk": ("kinora-android-arm64-v8a-unsigned", True),
-        f"Kinora_{version}_android-arm32.apk": ("kinora-android-armeabi-v7a-unsigned", True),
-        f"Kinora_{version}_android-x86_64.apk": ("kinora-android-x86_64-unsigned", True),
-        f"Kinora_{version}_x64-setup.exe": ("kinora-windows-x64-setup", False),
-        f"Kinora_{version}_amd64.deb": ("kinora-linux-amd64-deb", False),
-        f"kinora-server_{version}_linux-arm64": ("kinora-server-linux-arm64", False),
+        f"Kinora-Stream_{version}_Android-AndroidTV-arm64.apk": ("kinora-stream-android-arm64-v8a-unsigned", True),
+        f"Kinora-Stream_{version}_Android-AndroidTV-arm32.apk": ("kinora-stream-android-armeabi-v7a-unsigned", True),
+        f"Kinora-Stream_{version}_Android-AndroidTV-x86_64.apk": ("kinora-stream-android-x86_64-unsigned", True),
+        f"Kinora-Stream_{version}_Windows-x64-setup.exe": ("kinora-stream-windows-x64-setup", False),
+        f"Kinora-Stream_{version}_amd64.deb": ("kinora-stream-linux-amd64-deb", False),
     }
 
 
@@ -86,7 +60,7 @@ def check_run(run):
         sys.exit(f"CI run {run} is not of a branch in {REPO}")
     jobs = gh(f"actions/runs/{run}/jobs?per_page=100")["jobs"]
     bad = [f"{j['name']}: {j['conclusion'] or j['status']}" for j in jobs if j["conclusion"] != "success" and j["name"] not in NOT_NEEDED]
-    if bad or not jobs or info["path"] != ".github/workflows/ci.yml":
+    if bad or not jobs or info["path"] != ".github/workflows/packages.yml":
         sys.exit(f"CI run {run} is not green:\n  " + "\n  ".join(bad))
     return info["head_sha"]
 
@@ -105,7 +79,7 @@ def find_run(tag):
     if tag != f"v{version}":
         sys.exit(f"this code is version {version}, not {tag}")
     why = "no CI run is of this code: push it, and wait until its run is green"
-    for info in gh("actions/workflows/ci.yml/runs?status=completed&per_page=50")["workflow_runs"]:
+    for info in gh("actions/workflows/packages.yml/runs?status=completed&per_page=50")["workflow_runs"]:
         if info["event"] == "pull_request" or changed_since(info["head_sha"]):
             continue
         try:
@@ -128,7 +102,12 @@ def fetch(run, artifact, folder):
         data = z.read(name)
     packed.unlink()
     path = folder / artifact
-    path.write_bytes(data)
+    if artifact.endswith("-deb"):
+        original = folder / "original.deb"
+        original.write_bytes(data)
+        subprocess.run([ROOT / "scripts/stream-deb.sh", original, path], check=True)
+    else:
+        path.write_bytes(data)
     return path
 
 

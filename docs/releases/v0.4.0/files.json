@@ -1,0 +1,11 @@
+{
+  "run": 51764090790,
+  "commit": "8257517608fb50c1930884e9ecb4f7abafc36317",
+  "sha256": {
+    "Kinora-Stream_0.4.0_Android-AndroidTV-arm64.apk": "8a74f5be2f7b5910cce870bb345212e00381b0a1540d07a6abea630fc655c968",
+    "Kinora-Stream_0.4.0_Android-AndroidTV-arm32.apk": "2528d62f4f6e6fb409a356f501e3fd3a997f66d33ee826cd8ee9eba8ffdb592f",
+    "Kinora-Stream_0.4.0_Android-AndroidTV-x86_64.apk": "393f027820ae529cde1887d1e956a4e5ee61698da32c651b8f0803f785f2199f",
+    "Kinora-Stream_0.4.0_Windows-x64-setup.exe": "51accba67dd74315455c8369328544a064fc254052268bf865e60994398aa5ab",
+    "Kinora-Stream_0.4.0_amd64.deb": "c73b85016047fb66f69245914591024369b00228edacc0fc446deda79ca4b610"
+  }
+}
