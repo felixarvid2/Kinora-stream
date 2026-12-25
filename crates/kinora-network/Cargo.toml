@@ -1,0 +1,31 @@
+[package]
+name = "kinora-network"
+description = "Network sources for Kinora: SMB shares through a pure-Rust client, credentials in the OS keychain, and a local streaming proxy for the player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kinora-core.workspace = true
+smb2 = "0.43.4"
+getrandom = "0.3"
+httpdate = "1"
+quick-xml = "0.38"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tracing.workspace = true
+url = "2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+kinora-db.workspace = true
+kinora-server.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util", "process"] }

@@ -1,0 +1,237 @@
+use kinora_core::MediaKind;
+use kinora_core::settings::HwDecode;
+use kinora_db::{HistoryEntry, PlaybackPosition};
+use kinora_playback::{PlaybackSnapshot, VideoAdjustments};
+use serde::Deserialize;
+use tauri::{AppHandle, State};
+
+use crate::playback::{OpenResult, PlaybackService};
+use crate::{AppState, CommandResult};
+
+#[tauri::command]
+pub async fn cast_devices() -> CommandResult<Vec<kinora_cast::Device>> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "android")]
+        let _multicast = crate::android::Multicast::acquire();
+        kinora_cast::discover().map_err(|e| crate::CommandError::Playback(e.to_string()))
+    })
+    .await
+    .map_err(|e| crate::CommandError::Internal(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn cast_start(
+    app: AppHandle,
+    playback: State<'_, PlaybackService>,
+    address: std::net::Ipv4Addr,
+    name: String,
+    location: String,
+) -> CommandResult<()> {
+    playback.cast(app, address, name, location).await
+}
+
+/// Open a file path or URL. Resumes from the stored position unless
+/// `resume` is false.
+#[tauri::command]
+pub async fn player_open(
+    app: AppHandle,
+    playback: State<'_, PlaybackService>,
+    location: String,
+    resume: Option<bool>,
+) -> CommandResult<OpenResult> {
+    playback.open(&app, location, resume.unwrap_or(true)).await
+}
+
+#[tauri::command]
+pub fn player_state(playback: State<'_, PlaybackService>) -> Option<PlaybackSnapshot> {
+    playback.snapshot()
+}
+
+/// Every player control, as one tagged command so the IPC surface stays small.
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PlayerCommand {
+    Play,
+    Pause,
+    TogglePause,
+    Stop,
+    SeekTo { seconds: f64 },
+    SeekBy { seconds: f64 },
+    FrameStep,
+    FrameBackStep,
+    SetVolume { volume: f64 },
+    SetMuted { muted: bool },
+    SetSpeed { speed: f64 },
+    SetAudioTrack { id: Option<i64> },
+    SetSubtitleTrack { id: Option<i64> },
+    AddSubtitle { path: String },
+    SetSubtitleDelay { seconds: f64 },
+    SetAudioDelay { seconds: f64 },
+    SetChapter { index: i64 },
+    StepChapter { delta: i64 },
+    CycleAbLoop,
+    ClearAbLoop,
+    SetAspect { aspect: String },
+    SetAudioDevice { name: String },
+    SetFullscreen { fullscreen: bool },
+    SetOnTop { on_top: bool },
+    SetHwdec { hwdec: HwDecode },
+    SetVideoAdjustments { adjustments: VideoAdjustments },
+}
+
+#[tauri::command]
+pub async fn player_command(
+    app: AppHandle,
+    playback: State<'_, PlaybackService>,
+    command: PlayerCommand,
+) -> CommandResult<()> {
+    use PlayerCommand as C;
+    if let Some(s) = playback.snapshot().filter(|s| s.cast_device.is_some()) {
+        use kinora_cast::Control;
+        return playback.cast_control(match command {
+            C::Play => Control::Pause(false),
+            C::Pause => Control::Pause(true),
+            C::TogglePause => Control::Pause(!s.paused),
+            C::Stop => Control::Stop,
+            C::SeekTo { seconds } => Control::Seek(seconds),
+            C::SeekBy { seconds } => Control::Seek(s.position + seconds),
+            C::SetVolume { volume } => Control::Volume(volume),
+            C::SetMuted { muted } => Control::Mute(muted),
+            _ => {
+                return Err(crate::CommandError::Playback(
+                    "Stop casting before changing this setting".into(),
+                ));
+            }
+        });
+    }
+    // Seeks may need a new stream from a server, which is async.
+    match &command {
+        C::SeekTo { seconds } => return playback.seek(&app, *seconds).await,
+        C::SeekBy { seconds } => {
+            let position = playback.snapshot().map(|s| s.position).unwrap_or(0.0);
+            return playback.seek(&app, position + *seconds).await;
+        }
+        _ => {}
+    }
+    playback.with_player(|p| match &command {
+        C::Play => p.play(),
+        C::Pause => p.pause(),
+        C::TogglePause => p.toggle_pause(),
+        C::Stop => p.stop(),
+        C::SeekTo { .. } | C::SeekBy { .. } => unreachable!("handled above"),
+        C::FrameStep => p.frame_step(),
+        C::FrameBackStep => p.frame_back_step(),
+        C::SetVolume { volume } => p.set_volume(*volume),
+        C::SetMuted { muted } => p.set_muted(*muted),
+        C::SetSpeed { speed } => p.set_speed(*speed),
+        C::SetAudioTrack { id } => p.set_audio_track(*id),
+        C::SetSubtitleTrack { id } => p.set_subtitle_track(*id),
+        C::AddSubtitle { path } => p.add_subtitle(path),
+        C::SetSubtitleDelay { seconds } => p.set_subtitle_delay(*seconds),
+        C::SetAudioDelay { seconds } => p.set_audio_delay(*seconds),
+        C::SetChapter { index } => p.set_chapter(*index),
+        C::StepChapter { delta } => p.step_chapter(*delta),
+        C::CycleAbLoop => p.cycle_ab_loop(),
+        C::ClearAbLoop => p.clear_ab_loop(),
+        C::SetAspect { aspect } => p.set_aspect(aspect),
+        C::SetAudioDevice { name } => p.set_audio_device(name),
+        C::SetFullscreen { fullscreen } => p.set_fullscreen(*fullscreen),
+        C::SetOnTop { on_top } => p.set_on_top(*on_top),
+        C::SetHwdec { hwdec } => p.set_hwdec(*hwdec),
+        C::SetVideoAdjustments { adjustments } => p.set_video_adjustments(adjustments),
+    })
+}
+
+/// Save a screenshot; returns the file path.
+#[tauri::command]
+pub fn player_screenshot(
+    playback: State<'_, PlaybackService>,
+    with_subtitles: bool,
+) -> CommandResult<String> {
+    playback
+        .with_player(|p| p.screenshot(with_subtitles))
+        .map(|p| {
+            #[cfg(target_os = "android")]
+            let p = crate::android::save_picture(p);
+            p.display().to_string()
+        })
+}
+
+#[tauri::command]
+pub async fn playback_history(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> CommandResult<Vec<HistoryEntry>> {
+    Ok(state
+        .db
+        .recent_history(limit.unwrap_or(50).clamp(1, 500))
+        .await?)
+}
+
+#[tauri::command]
+pub async fn continue_watching(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> CommandResult<Vec<PlaybackPosition>> {
+    Ok(state
+        .db
+        .in_progress(limit.unwrap_or(20).clamp(1, 200))
+        .await?)
+}
+
+/// Extensions for the "Open file" dialog filter.
+#[tauri::command]
+pub fn playable_extensions() -> Vec<&'static str> {
+    MediaKind::playable_extensions().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_deserialise_from_frontend_json() {
+        let c: PlayerCommand = serde_json::from_str(r#"{"type":"seek_by","seconds":-10}"#).unwrap();
+        assert!(matches!(c, PlayerCommand::SeekBy { seconds } if seconds == -10.0));
+        let c: PlayerCommand =
+            serde_json::from_str(r#"{"type":"set_subtitle_track","id":null}"#).unwrap();
+        assert!(matches!(c, PlayerCommand::SetSubtitleTrack { id: None }));
+        let c: PlayerCommand =
+            serde_json::from_str(r#"{"type":"set_on_top","onTop":true}"#).unwrap();
+        assert!(matches!(c, PlayerCommand::SetOnTop { on_top: true }));
+        let c: PlayerCommand =
+            serde_json::from_str(r#"{"type":"set_hwdec","hwdec":"auto-safe"}"#).unwrap();
+        assert!(matches!(
+            c,
+            PlayerCommand::SetHwdec {
+                hwdec: HwDecode::AutoSafe
+            }
+        ));
+    }
+}
+
+/// Where the player page's video area is (CSS pixels), or `None` to hide
+/// the embedded video. Only used for embedded video under X11.
+#[tauri::command]
+pub fn set_video_area(
+    window: tauri::WebviewWindow,
+    video: State<'_, crate::video_area::VideoArea>,
+    area: Option<crate::video_area::Area>,
+) {
+    let placement = area.and_then(|a| {
+        let scale = window.scale_factor().ok()?;
+        let inner = window.inner_size().ok()?;
+        crate::video_area::place(a, scale, (inner.width, inner.height))
+    });
+    video.set(placement);
+}
+
+/// Whether embedded video can show inside this window (Linux under X11).
+#[tauri::command]
+pub fn video_area_available(window: tauri::WebviewWindow) -> bool {
+    crate::playback::x11_parent(&window).is_some()
+}

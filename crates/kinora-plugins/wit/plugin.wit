@@ -1,0 +1,150 @@
+// The interfaces between Kinora and its plugins. A plugin is a WebAssembly
+// component that targets one of the worlds below. It gets nothing but the
+// imports listed here: no filesystem, no clock, no sockets.
+package kinora:plugin@0.1.0;
+
+interface types {
+    enum media-kind {
+        movie,
+        show,
+        album,
+    }
+
+    /// What the library knows about an item it wants metadata for.
+    record search-query {
+        kind: media-kind,
+        title: string,
+        year: option<u32>,
+    }
+
+    /// One possible match, as a plugin found it.
+    record candidate {
+        /// The plugin's own id for the item, passed back to `details`.
+        id: string,
+        title: string,
+        year: option<u32>,
+        overview: option<string>,
+        poster-url: option<string>,
+        genres: list<string>,
+    }
+}
+
+/// What Kinora offers every plugin.
+interface host {
+    enum level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// Write to Kinora's log, tagged with the plugin's id.
+    log: func(level: level, message: string);
+
+    record response {
+        status: u16,
+        content-type: option<string>,
+        body: list<u8>,
+    }
+
+    /// GET an http(s) URL. Only hosts the user granted to this plugin are
+    /// reachable; redirects are not followed; bodies are capped.
+    http-get: func(url: string) -> result<response, string>;
+}
+
+interface metadata {
+    use types.{search-query, candidate};
+
+    /// Find items matching `query`, best first.
+    search: func(query: search-query) -> result<list<candidate>, string>;
+}
+
+world metadata-provider {
+    import host;
+    export metadata;
+}
+
+interface subtitles {
+    /// What is playing, as far as Kinora knows it.
+    record subtitle-query {
+        /// The film's title, or the show's title for an episode.
+        title: string,
+        year: option<u32>,
+        season: option<u32>,
+        episode: option<u32>,
+        /// Languages the user prefers, most preferred first (ISO 639 codes,
+        /// e.g. `sv`, `eng`). Empty when no preference is set.
+        languages: list<string>,
+        /// The file's name without its folder, e.g. `Film.2019.1080p.mkv`.
+        file-name: option<string>,
+    }
+
+    /// One subtitle a plugin found.
+    record subtitle {
+        /// The plugin's own id for it, passed back to `download`.
+        id: string,
+        /// ISO 639 code of its language.
+        language: string,
+        /// What to show the user, e.g. the release it was made for.
+        name: string,
+        /// `srt`, `vtt` or `ass`.
+        format: string,
+        hearing-impaired: bool,
+    }
+
+    /// Find subtitles for `query`, best first.
+    search: func(query: subtitle-query) -> result<list<subtitle>, string>;
+
+    /// The subtitle file itself (text in its `format`, UTF-8 preferred).
+    download: func(id: string) -> result<list<u8>, string>;
+}
+
+world subtitle-provider {
+    import host;
+    export subtitles;
+}
+
+interface actions {
+    /// The item on the page an action is offered on.
+    record item {
+        /// `movie`, `show`, `season`, `episode`, `album`, `artist`, `track`
+        /// or `video`.
+        kind: string,
+        title: string,
+        year: option<u32>,
+        /// The show's or artist's title, for a season, episode or track.
+        parent-title: option<string>,
+        season: option<u32>,
+        episode: option<u32>,
+        /// The item's ids at metadata sources, as (source, id), e.g.
+        /// (`imdb`, `tt0113277`) or (`tmdb`, `949`).
+        external-ids: list<tuple<string, string>>,
+    }
+
+    /// An action shown in the item page's menu.
+    record action {
+        /// The plugin's own id for it, passed back to `run`.
+        id: string,
+        /// What the menu shows, e.g. "Open on Example Wiki".
+        label: string,
+    }
+
+    variant outcome {
+        /// A short message to show the user.
+        message(string),
+        /// An http(s) page to open in the user's browser. Kinora shows the
+        /// address and opens it only if the user agrees.
+        open-url(string),
+    }
+
+    /// The actions this plugin offers for `item` (none is fine).
+    actions: func(item: item) -> list<action>;
+
+    /// Carry out one of the actions `actions` offered for `item`.
+    run: func(id: string, item: item) -> result<outcome, string>;
+}
+
+world item-actions {
+    import host;
+    export actions;
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- The Streams page reaches the user's Stremio-protocol add-on over plain
+         HTTP, on loopback or on the local network. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -1,0 +1,809 @@
+//! Connects the playback engine to the database and the UI.
+//!
+//! The engine only plays locations. This service adds what a media center
+//! needs around it: resume points, watch history, watched state, and
+//! forwarding player state to the frontend as Tauri events.
+
+mod cast;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use kinora_core::AppSettings;
+#[cfg(not(target_os = "android"))]
+use kinora_core::settings::VideoSurfaceMode;
+use kinora_db::{Database, PositionUpdate};
+use kinora_playback::{
+    EndReason, LoadOptions, PlaybackSnapshot, Player, PlayerConfig, PlayerEvent, Queue, QueueEntry,
+    RepeatMode, VideoSurface,
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::{AppState, CommandError, CommandResult};
+
+/// Event names the frontend listens to.
+pub const STATE_EVENT: &str = "player://state";
+pub const ENDED_EVENT: &str = "player://ended";
+pub const ERROR_EVENT: &str = "player://error";
+pub const QUEUE_EVENT: &str = "player://queue";
+
+/// How often the resume point is written while playing.
+const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// What is being played, for history and resume points.
+#[derive(Debug, Clone)]
+struct Session {
+    location: String,
+    history_id: Option<i64>,
+    last_saved: Instant,
+}
+
+#[derive(Default)]
+struct Inner {
+    player: Option<Player>,
+    session: Option<Session>,
+    queue: Queue,
+    cast: Option<cast::Casting>,
+    /// Resolved source, kept private (can include a proxy token).
+    source: Option<(String, String)>,
+    /// The playing file is a server's HLS stream that starts this far
+    /// into the film: only the part it has encoded can be seeked in.
+    transcoded: Option<Transcoded>,
+    /// The playing file is being reopened at another point; its end and
+    /// the reload are one play, not two.
+    restarting: Option<Restart>,
+}
+
+#[derive(Debug, Clone)]
+struct Restart {
+    location: String,
+    /// The new stream has been handed to the player: an error from now on
+    /// is the new stream's, not the old one's.
+    loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Transcoded {
+    location: String,
+    start: f64,
+}
+
+/// Seconds short of the encoded part's end beyond which a seek restarts
+/// the stream instead: the last segment may still be being written.
+const ENCODED_MARGIN: f64 = 4.0;
+
+/// The queue as the frontend sees it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueView {
+    pub entries: Vec<QueueEntry>,
+    pub current: Option<usize>,
+    pub repeat: RepeatMode,
+    pub has_next: bool,
+    pub has_previous: bool,
+}
+
+impl From<&Queue> for QueueView {
+    fn from(q: &Queue) -> Self {
+        Self {
+            entries: q.entries().to_vec(),
+            current: q.current_index(),
+            repeat: q.repeat(),
+            has_next: q.has_next(),
+            has_previous: q.has_previous(),
+        }
+    }
+}
+
+/// Which way to move in the queue.
+#[derive(Debug, Clone, Copy)]
+pub enum Step {
+    Next,
+    Previous,
+    To(usize),
+}
+
+/// Result of opening a location.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenResult {
+    pub location: String,
+    /// Where playback starts, in seconds (non-zero when resuming).
+    pub start: f64,
+}
+
+pub struct PlaybackService {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl PlaybackService {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run `f` with the live player, if there is one.
+    pub fn with_player<T>(
+        &self,
+        f: impl FnOnce(&Player) -> kinora_playback::PlaybackResult<T>,
+    ) -> CommandResult<T> {
+        let inner = self.lock();
+        let player = inner
+            .player
+            .as_ref()
+            .filter(|p| p.is_alive())
+            .ok_or_else(|| CommandError::Playback("nothing is playing".into()))?;
+        f(player).map_err(|e| CommandError::Playback(e.to_string()))
+    }
+
+    /// The location the current playback is recorded under (its resume
+    /// point and history), if something is playing.
+    pub fn session_location(&self) -> Option<String> {
+        self.lock().session.as_ref().map(|s| s.location.clone())
+    }
+
+    pub fn snapshot(&self) -> Option<PlaybackSnapshot> {
+        let inner = self.lock();
+        inner
+            .cast
+            .as_ref()
+            .map(|c| c.snapshot.clone())
+            .or_else(|| inner.player.as_ref().map(Player::snapshot))
+    }
+
+    /// Drop an idle player so the next file picks up new settings.
+    pub fn settings_changed(&self) {
+        let old = {
+            let mut inner = self.lock();
+            if inner.player.as_ref().is_some_and(|p| p.snapshot().idle) {
+                inner.player.take()
+            } else {
+                None
+            }
+        };
+        // Dropped outside the lock: dropping joins the event thread, which may
+        // be waiting for that lock.
+        drop(old);
+    }
+
+    /// The queue right now.
+    pub fn queue(&self) -> QueueView {
+        QueueView::from(&self.lock().queue)
+    }
+
+    /// Change the queue without changing what plays, and tell the frontend.
+    pub fn edit_queue<T>(&self, app: &AppHandle, f: impl FnOnce(&mut Queue) -> T) -> T {
+        let (result, view) = {
+            let mut inner = self.lock();
+            let result = f(&mut inner.queue);
+            (result, QueueView::from(&inner.queue))
+        };
+        let _ = app.emit(QUEUE_EVENT, &view);
+        result
+    }
+
+    /// Replace the queue and play from `start`.
+    pub async fn play_queue(
+        &self,
+        app: &AppHandle,
+        entries: Vec<QueueEntry>,
+        start: usize,
+        resume: bool,
+    ) -> CommandResult<OpenResult> {
+        let entry = self
+            .edit_queue(app, |q| q.replace(entries, start).cloned())
+            .ok_or_else(|| CommandError::Invalid("nothing to play".into()))?;
+        let title = entry.given_title();
+        self.open_inner(app, entry.location, title, resume, true, None)
+            .await
+    }
+
+    /// Play the next or previous entry, or a given one.
+    pub async fn step(&self, app: &AppHandle, step: Step) -> CommandResult<Option<OpenResult>> {
+        let entry = self.edit_queue(app, |q| {
+            match step {
+                Step::Next => q.skip_forward(),
+                Step::Previous => q.skip_back(),
+                Step::To(i) => q.jump(i),
+            }
+            .cloned()
+        });
+        match entry {
+            Some(e) => {
+                let title = e.given_title();
+                Ok(Some(
+                    self.open_inner(app, e.location, title, true, true, None)
+                        .await?,
+                ))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Open `location`, resuming from the stored position when `resume`.
+    /// Opening something that is not in the queue replaces the queue.
+    pub async fn open(
+        &self,
+        app: &AppHandle,
+        location: String,
+        resume: bool,
+    ) -> CommandResult<OpenResult> {
+        self.open_inner(app, location, None, resume, false, None)
+            .await
+    }
+
+    /// Seek to `target` seconds. A server's transcoded stream holds only
+    /// the part it has encoded so far, from where it started; a seek
+    /// outside that part starts a new stream at the target.
+    pub async fn seek(&self, app: &AppHandle, target: f64) -> CommandResult<()> {
+        let restart = {
+            let inner = self.lock();
+            let player = inner
+                .player
+                .as_ref()
+                .filter(|p| p.is_alive())
+                .ok_or_else(|| CommandError::Playback("nothing is playing".into()))?;
+            let snapshot = player.snapshot();
+            // A stream started at the very end would hold nothing.
+            let target = match snapshot.duration {
+                Some(d) if d > 2.0 => target.clamp(0.0, d - 2.0),
+                _ => target.max(0.0),
+            };
+            match (&inner.transcoded, snapshot.location) {
+                (Some(t), Some(location)) if t.location == location => {
+                    let end = t.start + player.stream_length().unwrap_or(0.0);
+                    let inside = target >= t.start - 0.5 && target <= end - ENCODED_MARGIN;
+                    (!inside).then_some((location, snapshot.media_title, target))
+                }
+                _ => None,
+            }
+        };
+        match restart {
+            Some((location, title, target)) => {
+                tracing::info!(%location, target, "seek outside the encoded part; restarting the stream");
+                self.lock().restarting = Some(Restart {
+                    location: location.clone(),
+                    loaded: false,
+                });
+                let result = self
+                    .open_inner(app, location, title, false, true, Some(target))
+                    .await;
+                if result.is_err() {
+                    self.lock().restarting = None;
+                }
+                result.map(|_| ())
+            }
+            None => self.with_player(|p| p.seek_to(target)),
+        }
+    }
+
+    /// Open `location`. `start_at` overrides the resume point and keeps the
+    /// current file's track choices (a stream restarted at a seek target).
+    async fn open_inner(
+        &self,
+        app: &AppHandle,
+        location: String,
+        title: Option<String>,
+        resume: bool,
+        from_queue: bool,
+        start_at: Option<f64>,
+    ) -> CommandResult<OpenResult> {
+        let state = app.state::<AppState>();
+        let settings = state.settings.read().await.clone();
+        #[cfg(target_os = "android")]
+        let (location, title, document) = crate::android::open_document(location, title)?;
+        let location = canonical_location(&location)?;
+        let (location, stream_url) = app
+            .state::<crate::network::NetworkService>()
+            .resolve(&state.db, &location)
+            .await?;
+        #[cfg(target_os = "android")]
+        let stream_url = stream_url.or(document);
+
+        let saved = state.db.get_position(&location).await?;
+        let mut options = LoadOptions::default();
+        if let Some(p) = saved.as_ref().filter(|_| resume) {
+            let position = p.position_ms as f64 / 1000.0;
+            let percent = p
+                .duration_ms
+                .filter(|d| *d > 0)
+                .map(|d| p.position_ms as f64 * 100.0 / d as f64);
+            let pb = &settings.playback;
+            let resumable = percent.is_none_or(|pc| {
+                pc >= pb.resume_threshold_percent && pc < pb.watched_threshold_percent
+            });
+            if resumable && position > 0.0 {
+                options.start = Some(position);
+            }
+            options.audio_track = p.audio_track.map(Some);
+            options.subtitle_track = p.subtitle_track.map(|t| if t < 0 { None } else { Some(t) });
+            options.subtitle_delay = p.subtitle_delay_ms as f64 / 1000.0;
+            options.audio_delay = p.audio_delay_ms as f64 / 1000.0;
+        }
+        if let Some(at) = start_at {
+            options.start = Some(at);
+            if let Some(s) = self.snapshot() {
+                options.paused = s.paused;
+                options.audio_track = Some(s.audio_track);
+                options.subtitle_track = Some(s.subtitle_track);
+                options.subtitle_delay = s.subtitle_delay;
+                options.audio_delay = s.audio_delay;
+            }
+        }
+        // Subtitles a plugin downloaded for it before, if still there.
+        options.external_subtitles = state
+            .db
+            .downloaded_subtitles(&location)
+            .await?
+            .into_iter()
+            .filter(|p| std::path::Path::new(p).is_file())
+            .collect();
+        options.stream_url = stream_url;
+        let given_title = title.clone();
+        options.title = title;
+        let start = options.start.unwrap_or(0.0);
+        let mut transcoded = None;
+        if let Some(source) = app
+            .state::<crate::remote::RemoteService>()
+            .player_source(&state.db, &location, start)
+            .await?
+        {
+            options.stream_url = Some(source.url);
+            if source.transcoded {
+                // The server starts the stream at the resume point, and
+                // its timestamps say where in the film that is.
+                options.start = None;
+                options.absolute_time = true;
+                options.duration = source.duration;
+                transcoded = Some(Transcoded {
+                    location: location.clone(),
+                    start,
+                });
+            }
+        }
+
+        let dead = {
+            let mut inner = self.lock();
+            let dead = inner.player.take_if(|p| !p.is_alive());
+            if inner.player.is_none() {
+                inner.player =
+                    Some(self.create_player(app, &settings, &state.paths.screenshots())?);
+            }
+            let player = inner.player.as_ref().expect("player was just created");
+            let source = options
+                .stream_url
+                .clone()
+                .unwrap_or_else(|| location.clone());
+            player
+                .load(&location, options)
+                .map_err(|e| CommandError::Playback(e.to_string()))?;
+            inner.source = Some((location.clone(), source));
+            inner.transcoded = transcoded;
+            if let Some(r) = inner.restarting.as_mut()
+                && r.location == location
+            {
+                r.loaded = true;
+            }
+            if from_queue {
+                // Same file, canonical spelling, so later lookups match.
+                if let Some(i) = inner.queue.current_index() {
+                    inner.queue.set_location(i, &location);
+                }
+            } else {
+                inner.queue.sync_to(&location, given_title.as_deref());
+            }
+            let _ = app.emit(QUEUE_EVENT, QueueView::from(&inner.queue));
+            dead
+        };
+        drop(dead);
+        tracing::info!(%location, start, "opening media");
+        Ok(OpenResult { location, start })
+    }
+
+    fn create_player(
+        &self,
+        app: &AppHandle,
+        settings: &AppSettings,
+        shots: &std::path::Path,
+    ) -> CommandResult<Player> {
+        ensure_c_numeric_locale();
+        #[cfg(target_os = "android")]
+        let surface = VideoSurface::Attached;
+        #[cfg(not(target_os = "android"))]
+        let surface = match settings.playback.video_surface {
+            VideoSurfaceMode::Window => VideoSurface::OwnWindow,
+            VideoSurfaceMode::Embedded => embedded_surface(app).unwrap_or_else(|| {
+                tracing::warn!(
+                    "embedded video is not available on this platform; using a player window"
+                );
+                VideoSurface::OwnWindow
+            }),
+        };
+        let config = PlayerConfig::from_settings(settings, surface, shots.to_path_buf());
+        let app = app.clone();
+        let inner = Arc::clone(&self.inner);
+        let player = Player::new(config, move |event| handle_event(&app, &inner, event))
+            .map_err(|e| CommandError::Playback(e.to_string()))?;
+        #[cfg(target_os = "android")]
+        crate::android::give_surface(&player);
+        Ok(player)
+    }
+}
+
+/// Paths are made absolute so the same file always has the same resume key;
+/// URLs are kept as they are.
+fn canonical_location(location: &str) -> CommandResult<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err(CommandError::Invalid("nothing to open".into()));
+    }
+    if is_url(location) {
+        return Ok(location.to_string());
+    }
+    let path = std::path::Path::new(location);
+    let canonical = kinora_core::paths::canonical(path)
+        .map_err(|e| CommandError::Invalid(format!("cannot open {location}: {e}")))?;
+    if !canonical.is_file() {
+        return Err(CommandError::Invalid(format!("{location} is not a file")));
+    }
+    Ok(canonical.display().to_string())
+}
+
+/// True for `scheme://...` locations (http, https, rtsp, smb, ...).
+pub fn is_url(location: &str) -> bool {
+    location.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+fn publish(app: &AppHandle, inner: &Arc<Mutex<Inner>>, snapshot: PlaybackSnapshot) {
+    let _ = app.emit(STATE_EVENT, &snapshot);
+    #[cfg(target_os = "android")]
+    crate::android::show_playing(app, &snapshot);
+    let due = {
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.session.as_mut() {
+            Some(s) if !snapshot.paused && s.last_saved.elapsed() >= SAVE_INTERVAL => {
+                s.last_saved = Instant::now();
+                true
+            }
+            _ => false,
+        }
+    };
+    if due && let Some(location) = snapshot.location.clone() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            save_position(&app, &location, &snapshot).await;
+        });
+    }
+}
+
+fn handle_event(app: &AppHandle, inner: &Arc<Mutex<Inner>>, event: PlayerEvent) {
+    match event {
+        PlayerEvent::State(snapshot) => {
+            {
+                let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.cast.is_some() {
+                    // mpv can be unpaused directly in its own window.
+                    if !snapshot.paused
+                        && let Some(player) = &guard.player
+                    {
+                        let _ = player.pause();
+                    }
+                    return;
+                }
+            }
+            publish(app, inner, snapshot);
+        }
+        PlayerEvent::FileLoaded { location } => {
+            let (title, restarted) = {
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                let restarted = guard
+                    .restarting
+                    .take_if(|r| r.location == location)
+                    .is_some()
+                    && guard
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.location == location);
+                let title = guard.player.as_ref().and_then(|p| p.snapshot().media_title);
+                (title, restarted)
+            };
+            if restarted {
+                // The same play goes on from another point.
+                return;
+            }
+            let app = app.clone();
+            let inner = Arc::clone(inner);
+            tauri::async_runtime::spawn(async move {
+                let db = app.state::<AppState>().db.clone();
+                let history_id = match db.start_history(&location, title.as_deref()).await {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not record history");
+                        None
+                    }
+                };
+                inner.lock().unwrap_or_else(|e| e.into_inner()).session = Some(Session {
+                    location,
+                    history_id,
+                    last_saved: Instant::now(),
+                });
+            });
+        }
+        PlayerEvent::Ended {
+            location,
+            reason,
+            position,
+            duration,
+            error,
+        } => {
+            let session = {
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = guard.restarting.as_ref().filter(|r| r.location == location) {
+                    if !(r.loaded && reason == EndReason::Error) {
+                        // The old stream ended (replaced, or it reached the
+                        // end of what was encoded while the new one was
+                        // being started): nothing ended for the viewer, the
+                        // queue stays put and the history entry carries on.
+                        return;
+                    }
+                    // The new stream failed: this play ends here.
+                    guard.restarting = None;
+                }
+                if guard
+                    .transcoded
+                    .as_ref()
+                    .is_some_and(|t| t.location == location)
+                {
+                    guard.transcoded = None;
+                }
+                let snapshot = guard
+                    .cast
+                    .take_if(|c| c.snapshot.location.as_ref() == Some(&location))
+                    .map(|c| c.snapshot)
+                    .or_else(|| guard.player.as_ref().map(Player::snapshot));
+                let session = guard.session.take().filter(|s| s.location == location);
+                (session, snapshot)
+            };
+            let (session, snapshot) = session;
+            let position = snapshot
+                .as_ref()
+                .filter(|s| s.cast_device.is_some())
+                .map_or(position, |s| s.position);
+            if let Some(message) = &error {
+                let _ = app.emit(
+                    ERROR_EVENT,
+                    serde_json::json!({ "location": location, "message": message }),
+                );
+            }
+            let _ = app.emit(
+                ENDED_EVENT,
+                serde_json::json!({ "location": location, "reason": reason, "position": position }),
+            );
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                finish(
+                    &app, &location, reason, position, duration, session, snapshot,
+                )
+                .await;
+                // Only a file that played to its end moves the queue on; a
+                // stop, an error or a replaced file does not.
+                if reason == EndReason::Eof {
+                    let service = app.state::<PlaybackService>();
+                    let next = service.edit_queue(&app, |q| {
+                        if q.current().is_some_and(|e| e.location == location) {
+                            q.advance_after_end().cloned()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(entry) = next
+                        && let Err(e) = service
+                            .open_inner(
+                                &app,
+                                entry.location.clone(),
+                                entry.given_title(),
+                                true,
+                                true,
+                                None,
+                            )
+                            .await
+                    {
+                        tracing::warn!(location = %entry.location, error = %e, "could not play the next queue entry");
+                        let _ = app.emit(
+                            ERROR_EVENT,
+                            serde_json::json!({ "location": entry.location, "message": e.to_string() }),
+                        );
+                    }
+                }
+            });
+        }
+        PlayerEvent::Shutdown => {
+            inner.lock().unwrap_or_else(|e| e.into_inner()).cast = None;
+            tracing::info!("player shut down; a new one is created on the next open");
+        }
+    }
+}
+
+async fn finish(
+    app: &AppHandle,
+    location: &str,
+    reason: EndReason,
+    position: f64,
+    duration: Option<f64>,
+    session: Option<Session>,
+    snapshot: Option<PlaybackSnapshot>,
+) {
+    let state = app.state::<AppState>();
+    let watched_pct = state
+        .settings
+        .read()
+        .await
+        .playback
+        .watched_threshold_percent;
+    let completed = reason == EndReason::Eof
+        || duration.is_some_and(|d| d > 0.0 && position * 100.0 / d >= watched_pct);
+    let db: &Database = &state.db;
+    let snapshot_title = snapshot.as_ref().and_then(|s| s.media_title.clone());
+    let result = if completed {
+        db.clear_position(location).await
+    } else if reason != EndReason::Error && position > 0.0 {
+        let mut snap = snapshot.unwrap_or_default();
+        snap.position = position;
+        snap.duration = duration;
+        save_position_with(db, location, &snap).await
+    } else {
+        Ok(())
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "could not update resume point");
+    }
+    // A Kinora server's item: the server keeps its own resume point.
+    if completed || (reason != EndReason::Error && position > 0.0) {
+        app.state::<crate::remote::RemoteService>()
+            .report(db, &state.paths, location, position, duration, completed)
+            .await;
+    }
+    if let Some(id) = session.and_then(|s| s.history_id) {
+        let ms = (position * 1000.0) as i64;
+        let title = snapshot_title.as_deref();
+        if let Err(e) = db
+            .finish_history(
+                id,
+                ms,
+                duration.map(|d| (d * 1000.0) as i64),
+                completed,
+                title,
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "could not finish history entry");
+        }
+    }
+}
+
+async fn save_position(app: &AppHandle, location: &str, snapshot: &PlaybackSnapshot) {
+    let state = app.state::<AppState>();
+    if let Err(e) = save_position_with(&state.db, location, snapshot).await {
+        tracing::warn!(error = %e, "could not save resume point");
+    }
+    app.state::<crate::remote::RemoteService>()
+        .report(
+            &state.db,
+            &state.paths,
+            location,
+            snapshot.position,
+            snapshot.duration,
+            false,
+        )
+        .await;
+}
+
+async fn save_position_with(
+    db: &Database,
+    location: &str,
+    s: &PlaybackSnapshot,
+) -> kinora_db::DbResult<()> {
+    db.save_position(&PositionUpdate {
+        location,
+        file_id: None,
+        position_ms: (s.position * 1000.0) as i64,
+        duration_ms: s.duration.map(|d| (d * 1000.0) as i64),
+        audio_track: s.audio_track,
+        // -1 records "subtitles off" so it is restored as off.
+        subtitle_track: Some(s.subtitle_track.unwrap_or(-1)),
+        subtitle_delay_ms: (s.subtitle_delay * 1000.0) as i64,
+        audio_delay_ms: (s.audio_delay * 1000.0) as i64,
+    })
+    .await
+}
+
+#[cfg(not(target_os = "android"))]
+/// The native window mpv should render into, when embedding works here:
+/// the main window on Windows; under X11 a child window that follows the
+/// player page's video area (`video_area`). Wayland has no `wid` support.
+fn embedded_surface(app: &AppHandle) -> Option<VideoSurface> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = app.get_webview_window("main")?;
+    #[cfg(target_os = "linux")]
+    if let Some(parent) = x11_parent(&window) {
+        let area = app.state::<crate::video_area::VideoArea>();
+        return area
+            .window_in(parent)
+            .map(|id| VideoSurface::Embedded(i64::from(id)));
+    }
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(VideoSurface::Embedded(h.hwnd.get() as i64)),
+        _ => None,
+    }
+}
+
+/// The X11 window id of `window`, when it is an X11 window.
+pub fn x11_parent(window: &tauri::WebviewWindow) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    }
+}
+
+/// mpv requires the C numeric locale; GTK changes it to the user's locale at
+/// start-up, which would make mpv refuse to initialise.
+fn ensure_c_numeric_locale() {
+    #[cfg(unix)]
+    // SAFETY: called before mpv starts, from the thread creating the player.
+    unsafe {
+        libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_urls() {
+        assert!(is_url("https://example.com/a.mp4"));
+        assert!(is_url("rtsp://camera/stream"));
+        assert!(is_url("smb://nas/share/film.mkv"));
+        assert!(!is_url("/home/me/film.mkv"));
+        assert!(!is_url("C:\\Videos\\film.mkv"));
+        assert!(!is_url("://broken"));
+    }
+
+    #[test]
+    fn canonicalises_paths_and_keeps_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.mkv");
+        std::fs::write(&f, b"x").unwrap();
+        let rel = format!("{}/./a.mkv", dir.path().display());
+        assert_eq!(
+            canonical_location(&rel).unwrap(),
+            kinora_core::paths::canonical(&f)
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            canonical_location(" https://x/y.m3u8 ").unwrap(),
+            "https://x/y.m3u8"
+        );
+        assert!(canonical_location("").is_err());
+        assert!(canonical_location(&dir.path().display().to_string()).is_err());
+    }
+}

@@ -1,0 +1,1324 @@
+//! Offline copies of items on Kinora servers. A download fetches the
+//! server's direct-play stream into `downloads/<server>/` below the data
+//! folder, writing to a `.part` file that a paused or interrupted download
+//! continues with an HTTP range. A finished copy plays like any local file;
+//! its progress is still sent to the server when it can be reached.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kinora_core::AppPaths;
+use kinora_db::{Database, Download, NewDownload, PositionUpdate};
+use kinora_network::ServerClient;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::task::AbortHandle;
+
+use crate::remote::RemoteService;
+use crate::{CommandError, CommandResult};
+
+/// How often progress is written to the database while downloading.
+const PROGRESS_EVERY: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub struct DownloadService {
+    running: Arc<Mutex<HashMap<i64, AbortHandle>>>,
+}
+
+/// A file name for a title: letters, digits and a few safe characters.
+fn safe_name(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '(' | ')' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "item".into()
+    } else {
+        trimmed
+    }
+}
+
+/// The extension of the file the server would stream (its name is the
+/// last part of `files[0].path`), else `mkv`.
+fn extension_of(detail: &Value) -> String {
+    detail["files"][0]["path"]
+        .as_str()
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|e| (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "mkv".into())
+}
+
+/// "Show · S01E02" for an episode, the year for a film, else nothing.
+fn subtitle_of(detail: &Value) -> Option<String> {
+    match detail["kind"].as_str() {
+        Some("episode") => {
+            let show = detail["parentTitle"].as_str().unwrap_or_default();
+            match (
+                detail["seasonNumber"].as_i64(),
+                detail["episodeNumber"].as_i64(),
+            ) {
+                (Some(s), Some(e)) => Some(format!("{show} · S{s:02}E{e:02}")),
+                _ => Some(show.to_string()),
+            }
+        }
+        Some("track") => detail["parentTitle"].as_str().map(String::from),
+        _ => detail["year"].as_i64().map(|y| y.to_string()),
+    }
+}
+
+fn part_of(file: &Path) -> PathBuf {
+    let mut p = file.as_os_str().to_owned();
+    p.push(".part");
+    PathBuf::from(p)
+}
+
+impl DownloadService {
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<i64, AbortHandle>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_running(&self, id: i64) -> bool {
+        self.running().contains_key(&id)
+    }
+
+    /// Start downloading an item of a server.
+    pub async fn add(
+        &self,
+        db: &Database,
+        paths: &AppPaths,
+        remote: &RemoteService,
+        server_id: i64,
+        item_id: i64,
+        max_height: Option<u32>,
+    ) -> CommandResult<Download> {
+        if max_height.is_some_and(|h| !(144..=4320).contains(&h)) {
+            return Err(CommandError::Invalid(
+                "choose a height between 144 and 4320".into(),
+            ));
+        }
+        let detail = remote.item(db, paths, server_id, item_id).await?;
+        let kind = detail["kind"].as_str().unwrap_or("video").to_string();
+        if !matches!(kind.as_str(), "movie" | "episode" | "track" | "video") {
+            return Err(CommandError::Invalid(
+                "only films, episodes, tracks and videos can be downloaded".into(),
+            ));
+        }
+        let title = detail["title"].as_str().unwrap_or("Untitled").to_string();
+        // A smaller copy is remuxed into MP4 from the server's HLS stream.
+        let path = match max_height {
+            Some(h) => format!(
+                "downloads/{server_id}/{item_id}-{}-{h}p.mp4",
+                safe_name(&title)
+            ),
+            None => format!(
+                "downloads/{server_id}/{item_id}-{}.{}",
+                safe_name(&title),
+                extension_of(&detail)
+            ),
+        };
+        // Keep the poster with the copy: the server's image cache is
+        // refreshed and may be cleared.
+        let poster = match detail["poster"].as_str() {
+            Some(p) => {
+                let target = format!("downloads/{server_id}/{item_id}-poster");
+                let from = paths.root().join(p);
+                let to = paths.root().join(&target);
+                std::fs::create_dir_all(paths.downloads().join(server_id.to_string()))
+                    .map_err(|e| CommandError::Internal(e.to_string()))?;
+                std::fs::copy(&from, &to).ok().map(|_| target)
+            }
+            None => None,
+        };
+        let subtitle = subtitle_of(&detail);
+        let d = db
+            .add_download(&NewDownload {
+                server_id,
+                item_id,
+                title: &title,
+                subtitle: subtitle.as_deref(),
+                kind: &kind,
+                poster: poster.as_deref(),
+                path: &path,
+                max_height: max_height.map(i64::from),
+            })
+            .await?;
+        self.resume(db, paths, remote, d.id).await
+    }
+
+    /// Start (or continue) a download that is not running.
+    pub async fn resume(
+        &self,
+        db: &Database,
+        paths: &AppPaths,
+        remote: &RemoteService,
+        id: i64,
+    ) -> CommandResult<Download> {
+        let d = db.get_download(id).await?;
+        if d.status == "done" || self.is_running(id) {
+            return Ok(d);
+        }
+        let server = db.get_remote_server(d.server_id).await?;
+        let (client, token) = remote.access(&server)?;
+        db.set_download_status(id, "downloading", None).await?;
+        let job = Job {
+            db: db.clone(),
+            file: paths.root().join(&d.path),
+            client,
+            base: server.url.clone(),
+            token,
+            item: d.item_id,
+            id,
+            max_height: d.max_height,
+        };
+        let running = self.running.clone();
+        // Hold the lock while spawning, so the task cannot finish and
+        // remove itself before it is recorded.
+        {
+            let mut guard = self.running();
+            let handle = tokio::spawn(async move {
+                let result = job.run().await;
+                match &result {
+                    Ok(()) => {
+                        let _ = job.db.set_download_status(id, "done", None).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(download = id, error = %e, "download failed");
+                        let _ = job.db.set_download_status(id, "failed", Some(e)).await;
+                    }
+                }
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            });
+            guard.insert(id, handle.abort_handle());
+        }
+        Ok(db.get_download(id).await?)
+    }
+
+    /// Stop a running download; it continues from where it stopped.
+    pub async fn pause(&self, db: &Database, paths: &AppPaths, id: i64) -> CommandResult<Download> {
+        if let Some(handle) = self.running().remove(&id) {
+            handle.abort();
+        }
+        let d = db.get_download(id).await?;
+        if d.status != "done" {
+            let have = std::fs::metadata(part_of(&paths.root().join(&d.path)))
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            db.set_download_progress(id, have, None).await?;
+            db.set_download_status(id, "paused", None).await?;
+        }
+        Ok(db.get_download(id).await?)
+    }
+
+    /// Stop it if running and delete the copy.
+    pub async fn remove(&self, db: &Database, paths: &AppPaths, id: i64) -> CommandResult<()> {
+        if let Some(handle) = self.running().remove(&id) {
+            handle.abort();
+        }
+        let d = db.remove_download(id).await?;
+        let file = paths.root().join(&d.path);
+        for f in [part_of(&file), file] {
+            let _ = std::fs::remove_file(f);
+        }
+        if let Some(p) = d.poster {
+            let _ = std::fs::remove_file(paths.root().join(p));
+        }
+        Ok(())
+    }
+
+    /// Stop and delete every download of a server (before it is removed).
+    pub async fn remove_server(
+        &self,
+        db: &Database,
+        paths: &AppPaths,
+        server_id: i64,
+    ) -> CommandResult<()> {
+        for d in db.downloads_of_server(server_id).await? {
+            self.remove(db, paths, d.id).await?;
+        }
+        let _ = std::fs::remove_dir_all(paths.downloads().join(server_id.to_string()));
+        Ok(())
+    }
+
+    /// The local file of a finished download, with the server's resume
+    /// point copied in when the server answers quickly.
+    pub async fn playable(
+        &self,
+        db: &Database,
+        paths: &AppPaths,
+        remote: &RemoteService,
+        id: i64,
+    ) -> CommandResult<(String, String)> {
+        let d = db.get_download(id).await?;
+        if d.status != "done" {
+            return Err(CommandError::Invalid(format!(
+                "{} has not finished downloading",
+                d.title
+            )));
+        }
+        let file = kinora_core::paths::canonical(&paths.root().join(&d.path)).map_err(|_| {
+            CommandError::NotFound(format!("the downloaded copy of {} is missing", d.title))
+        })?;
+        let location = file.display().to_string();
+        let server_position = tokio::time::timeout(
+            Duration::from_secs(3),
+            remote.item(db, paths, d.server_id, d.item_id),
+        )
+        .await;
+        if let Ok(Ok(detail)) = server_position {
+            match detail["positionMs"].as_i64().filter(|ms| *ms > 0) {
+                Some(ms) => {
+                    db.save_position(&PositionUpdate {
+                        location: &location,
+                        file_id: None,
+                        position_ms: ms,
+                        duration_ms: detail["runtimeMs"].as_i64(),
+                        audio_track: None,
+                        subtitle_track: None,
+                        subtitle_delay_ms: 0,
+                        audio_delay_ms: 0,
+                    })
+                    .await?;
+                }
+                None => db.clear_position(&location).await?,
+            }
+        }
+        Ok((location, d.title))
+    }
+}
+
+struct Job {
+    db: Database,
+    file: PathBuf,
+    client: ServerClient,
+    base: String,
+    token: String,
+    item: i64,
+    id: i64,
+    max_height: Option<i64>,
+}
+
+/// A segment name the server may list: letters, digits, `.`, `_`, `-`.
+fn segment_name(line: &str) -> Option<&str> {
+    let ok = !line.is_empty()
+        && line.len() <= 64
+        && !line.starts_with('.')
+        && line
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    ok.then_some(line)
+}
+
+/// The segments of an HLS media playlist with their durations, and
+/// whether it is complete.
+fn parse_playlist(text: &str) -> (Vec<(String, f64)>, bool) {
+    let mut out = Vec::new();
+    let mut duration = None;
+    let mut complete = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            duration = d.split(',').next().and_then(|d| d.parse::<f64>().ok());
+        } else if line == "#EXT-X-ENDLIST" {
+            complete = true;
+        } else if !line.starts_with('#')
+            && let Some(name) = segment_name(line)
+        {
+            out.push((name.to_string(), duration.take().unwrap_or(0.0)));
+        }
+    }
+    (out, complete)
+}
+
+impl Job {
+    async fn run(&self) -> Result<(), String> {
+        if let Some(h) = self.max_height {
+            return self.run_transcoded(h).await;
+        }
+        let part = part_of(&self.file);
+        if let Some(dir) = self.file.parent() {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let have = tokio::fs::metadata(&part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut t = self
+            .client
+            .transfer(
+                &self.base,
+                &self.token,
+                &format!("/api/items/{}/stream", self.item),
+                have,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut received = if t.resumed { have } else { 0 };
+        let mut out = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(t.resumed)
+            .truncate(!t.resumed)
+            .open(&part)
+            .await
+            .map_err(|e| e.to_string())?;
+        let total = t.total.map(|n| n as i64);
+        let _ = self
+            .db
+            .set_download_progress(self.id, received as i64, total)
+            .await;
+        // The server must send exactly the body its `Content-Range` names,
+        // and stop at the size it announced. A broken answer never becomes
+        // a finished copy: the bytes that did arrive are kept to resume.
+        let expected_end = t.expected.map(|n| received.saturating_add(n));
+        let limit = expected_end.or(t.total);
+        let mut last = Instant::now();
+        while let Some(chunk) = t
+            .response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            if limit.is_some_and(|end| received.saturating_add(chunk.len() as u64) > end) {
+                return Err("the server sent more bytes than it announced".into());
+            }
+            out.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            received += chunk.len() as u64;
+            if last.elapsed() >= PROGRESS_EVERY {
+                last = Instant::now();
+                let _ = self
+                    .db
+                    .set_download_progress(self.id, received as i64, None)
+                    .await;
+            }
+        }
+        out.flush().await.map_err(|e| e.to_string())?;
+        out.sync_all().await.map_err(|e| e.to_string())?;
+        drop(out);
+        let _ = self
+            .db
+            .set_download_progress(self.id, received as i64, None)
+            .await;
+        if let Some(end) = expected_end
+            && received != end
+        {
+            return Err(format!(
+                "the server sent {} of the {} bytes it announced; resume to fetch the rest",
+                received.saturating_sub(have),
+                end.saturating_sub(have)
+            ));
+        }
+        if let Some(total) = t.total
+            && received != total
+        {
+            return Err(format!(
+                "the server sent {received} of {total} bytes; resume to fetch the rest"
+            ));
+        }
+        tokio::fs::rename(&part, &self.file)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// A smaller copy: the server encodes an HLS stream; its playlist and
+    /// segments are fetched here (the token stays in this process, never
+    /// on a command line) and fed to a local ffmpeg that remuxes them into
+    /// MP4. Starts over when resumed.
+    async fn run_transcoded(&self, height: i64) -> Result<(), String> {
+        use std::process::Stdio;
+        let part = part_of(&self.file);
+        if let Some(dir) = self.file.parent() {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = tokio::fs::remove_file(&part).await;
+        let runtime_ms = self
+            .client
+            .get(
+                &self.base,
+                &self.token,
+                &format!("/api/items/{}", self.item),
+            )
+            .await
+            .ok()
+            .and_then(|d| d["runtimeMs"].as_i64())
+            .filter(|ms| *ms > 0);
+        let session = self
+            .client
+            .post(
+                &self.base,
+                &self.token,
+                &format!("/api/items/{}/transcode", self.item),
+                &serde_json::json!({ "maxHeight": height }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let (Some(playlist), Some(sid)) =
+            (session["playlist"].as_str(), session["session"].as_str())
+        else {
+            return Err("the server did not start a transcode".into());
+        };
+        let dir = playlist.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+        let stop = format!("/api/transcode/{sid}");
+
+        let mut ffmpeg = tokio::process::Command::new(kinora_media::tool_path("ffmpeg"));
+        ffmpeg
+            .args([
+                "-v", "error", "-y", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy",
+            ])
+            .args(["-movflags", "+faststart", "-f", "mp4"])
+            .arg(&part)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut ffmpeg = kinora_media::spawn(&mut ffmpeg)
+            .map_err(|e| format!("ffmpeg could not be started: {e}"))?;
+        let mut input = ffmpeg.stdin.take().expect("stdin is piped");
+
+        let result: Result<(), String> = async {
+            let mut fetched = 0usize;
+            let mut seconds = 0.0f64;
+            let mut written = 0i64;
+            let mut idle = Instant::now();
+            loop {
+                let text = self
+                    .client
+                    .get_text(&self.base, &self.token, playlist)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (segments, complete) = parse_playlist(&text);
+                let fresh = segments.len() > fetched;
+                for (name, duration) in segments.iter().skip(fetched) {
+                    let mut t = self
+                        .client
+                        .transfer(&self.base, &self.token, &format!("{dir}/{name}"), 0)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    while let Some(chunk) = t
+                        .response
+                        .chunk()
+                        .await
+                        .map_err(|e| e.without_url().to_string())?
+                    {
+                        input
+                            .write_all(&chunk)
+                            .await
+                            .map_err(|e| format!("ffmpeg stopped: {e}"))?;
+                        written += chunk.len() as i64;
+                    }
+                    fetched += 1;
+                    seconds += duration;
+                    let fraction = runtime_ms.map_or(0.0, |ms| seconds * 1000.0 / ms as f64);
+                    let _ = self
+                        .db
+                        .set_download_fraction(self.id, fraction.min(0.99), written)
+                        .await;
+                }
+                if complete && fetched >= segments.len() {
+                    return Ok(());
+                }
+                if fresh {
+                    idle = Instant::now();
+                } else if idle.elapsed() > Duration::from_secs(120) {
+                    return Err("the server stopped sending the stream".into());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        .await;
+        drop(input);
+        // The session is ended either way, so it does not keep encoding.
+        let _ = self.client.delete(&self.base, &self.token, &stop).await;
+        result?;
+        let out = ffmpeg.wait_with_output().await.map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "ffmpeg could not write the copy: {}",
+                err.lines().last().unwrap_or("unknown error")
+            ));
+        }
+        let size = tokio::fs::metadata(&part)
+            .await
+            .map(|m| m.len() as i64)
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .db
+            .set_download_progress(self.id, size, Some(size))
+            .await;
+        let _ = self.db.set_download_fraction(self.id, 1.0, size).await;
+        tokio::fs::rename(&part, &self.file)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real server with one 3 MB "film"; returns the server's address,
+    /// database, item and the film's bytes.
+    async fn server(dir: &Path) -> (String, Database, i64, Vec<u8>) {
+        use kinora_core::LibraryKind;
+        use kinora_db::{FileRecord, ItemPlacement};
+        use kinora_server::{AppState, auth};
+        let paths = AppPaths::at(dir.join("server"));
+        paths.ensure().unwrap();
+        let db = Database::open(&paths.database()).await.unwrap();
+        let media = dir.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let film: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+        let path = media.join("Heat (1995).mp4");
+        std::fs::write(&path, &film).unwrap();
+        let lib = db
+            .create_library("Films", LibraryKind::Movies)
+            .await
+            .unwrap()
+            .id;
+        let file = db
+            .upsert_file(&FileRecord {
+                library_id: lib,
+                path: path.to_str().unwrap().into(),
+                size_bytes: film.len() as i64,
+                modified_at: 1,
+                kind: "video".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let item = db
+            .place_file(
+                lib,
+                file,
+                &ItemPlacement::Movie {
+                    title: "Heat".into(),
+                    year: Some(1995),
+                },
+            )
+            .await
+            .unwrap();
+        std::fs::create_dir_all(paths.artwork_cache()).unwrap();
+        std::fs::write(paths.artwork_cache().join("p.jpg"), b"poster").unwrap();
+        sqlx::query("INSERT INTO artwork (item_id, kind, source, local_path, is_selected) VALUES (?, 'poster', 'local', 'cache/artwork/p.jpg', 1)")
+            .bind(item)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.create_user("Ada", &auth::hash_password("ada password").unwrap(), false)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(kinora_server::serve(
+            Arc::new(AppState::new(db.clone(), paths, 1)),
+            listener,
+            std::future::pending(),
+        ));
+        (addr, db, item, film)
+    }
+
+    async fn finished(db: &Database, id: i64) -> Download {
+        for _ in 0..200 {
+            let d = db.get_download(id).await.unwrap();
+            if d.status != "downloading" {
+                return d;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the download did not finish");
+    }
+
+    /// Start a server whose answers are `(head, body, pieces)`: the raw
+    /// status line and headers, the body bytes, and how many pieces the
+    /// body is written in (with a short pause between, so a test can see
+    /// the `.part` file mid-answer). Returns its URL and the `Range`
+    /// headers it was asked with, in order.
+    async fn answers(
+        replies: Vec<(String, Vec<u8>, usize)>,
+    ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let seen = ranges.clone();
+        tokio::spawn(async move {
+            for (head, body, pieces) in replies {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let range = text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("range")
+                        .then(|| value.trim().to_string())
+                });
+                seen.lock().unwrap().push(range);
+                let _ = sock.write_all(head.as_bytes()).await;
+                let size = body.len().div_ceil(pieces.max(1));
+                for piece in body.chunks(size.max(1)) {
+                    if sock.write_all(piece).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        (url, ranges)
+    }
+
+    /// An app database with one saved server, its token in a memory
+    /// keychain, and an empty download of item 7.
+    async fn download_of(
+        dir: &Path,
+        url: &str,
+        part: Option<&[u8]>,
+    ) -> (Database, AppPaths, RemoteService, Download) {
+        use kinora_network::{CredentialStore, MemoryStore};
+        let paths = AppPaths::at(dir.join("app"));
+        paths.ensure().unwrap();
+        let db = Database::open(&paths.database()).await.unwrap();
+        let store = Arc::new(MemoryStore::default());
+        store.set("ref", "token").unwrap();
+        let remote = RemoteService::with_store(store);
+        let server = db
+            .add_remote_server("Studio", url, "Ada", "ref")
+            .await
+            .unwrap();
+        let path = format!("downloads/{}/7-Film.mkv", server.id);
+        let d = db
+            .add_download(&NewDownload {
+                server_id: server.id,
+                item_id: 7,
+                title: "Film",
+                subtitle: None,
+                kind: "movie",
+                poster: None,
+                path: &path,
+                max_height: None,
+            })
+            .await
+            .unwrap();
+        if let Some(bytes) = part {
+            let file = paths.root().join(&d.path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(part_of(&file), bytes).unwrap();
+            db.set_download_status(d.id, "paused", None).await.unwrap();
+        }
+        (db, paths, remote, d)
+    }
+
+    #[tokio::test]
+    async fn downloads_finish_resume_play_and_go() {
+        use kinora_network::MemoryStore;
+        let dir = tempfile::tempdir().unwrap();
+        let (addr, server_db, item, film) = server(dir.path()).await;
+        let paths = AppPaths::at(dir.path().join("app"));
+        paths.ensure().unwrap();
+        let db = Database::open(&paths.database()).await.unwrap();
+        let remote = RemoteService::with_store(Arc::new(MemoryStore::default()));
+        let server = remote
+            .add(&db, "Studio", &addr, "Ada", "ada password")
+            .await
+            .unwrap();
+        let service = DownloadService::default();
+
+        // A whole download.
+        let d = service
+            .add(&db, &paths, &remote, server.id, item, None)
+            .await
+            .unwrap();
+        assert_eq!(d.path, format!("downloads/{}/{item}-Heat.mp4", server.id));
+        assert_eq!(d.subtitle.as_deref(), Some("1995"));
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "done", "{:?}", d.error);
+        assert_eq!(
+            (d.received_bytes, d.size_bytes),
+            (film.len() as i64, Some(film.len() as i64))
+        );
+        assert!(d.completed_at.is_some());
+        assert_eq!(std::fs::read(paths.root().join(&d.path)).unwrap(), film);
+        assert_eq!(
+            std::fs::read(paths.root().join(d.poster.as_ref().unwrap())).unwrap(),
+            b"poster"
+        );
+        assert!(!service.is_running(d.id));
+        assert!(
+            service
+                .add(&db, &paths, &remote, server.id, item, None)
+                .await
+                .is_err(),
+            "one copy per item"
+        );
+
+        // Played offline: progress reaches the server, and the next play
+        // starts from the server's position.
+        let (location, title) = service.playable(&db, &paths, &remote, d.id).await.unwrap();
+        assert_eq!(title, "Heat");
+        remote
+            .report(&db, &paths, &location, 42.0, Some(600.0), false)
+            .await;
+        let on_server = remote.item(&db, &paths, server.id, item).await.unwrap();
+        assert_eq!(on_server["positionMs"], 42_000);
+        db.clear_position(&location).await.unwrap();
+        service.playable(&db, &paths, &remote, d.id).await.unwrap();
+        assert_eq!(
+            db.get_position(&location)
+                .await
+                .unwrap()
+                .unwrap()
+                .position_ms,
+            42_000
+        );
+
+        // A paused download continues with a range: a marked prefix in the
+        // .part file stays in place.
+        service.remove(&db, &paths, d.id).await.unwrap();
+        assert!(!paths.root().join(&d.path).exists());
+        let again = db
+            .add_download(&NewDownload {
+                server_id: server.id,
+                item_id: item,
+                title: "Heat",
+                subtitle: None,
+                kind: "movie",
+                poster: None,
+                path: &d.path,
+                max_height: None,
+            })
+            .await
+            .unwrap();
+        let file = paths.root().join(&again.path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(part_of(&file), vec![0xEE; 1_000_000]).unwrap();
+        db.set_download_status(again.id, "paused", None)
+            .await
+            .unwrap();
+        service
+            .resume(&db, &paths, &remote, again.id)
+            .await
+            .unwrap();
+        let again = finished(&db, again.id).await;
+        assert_eq!(again.status, "done", "{:?}", again.error);
+        let got = std::fs::read(&file).unwrap();
+        assert_eq!(got.len(), film.len());
+        assert!(
+            got[..1_000_000].iter().all(|b| *b == 0xEE),
+            "resumed, not restarted"
+        );
+        assert_eq!(&got[1_000_000..], &film[1_000_000..]);
+
+        // Pausing a running download keeps what arrived.
+        service.remove(&db, &paths, again.id).await.unwrap();
+        let third = service
+            .add(&db, &paths, &remote, server.id, item, None)
+            .await
+            .unwrap();
+        let paused = service.pause(&db, &paths, third.id).await.unwrap();
+        assert!(
+            matches!(paused.status.as_str(), "paused" | "done"),
+            "{}",
+            paused.status
+        );
+        assert!(!service.is_running(third.id));
+
+        // Unplayable until finished; a missing server is an error, not a hang.
+        if paused.status == "paused" {
+            assert!(
+                service
+                    .playable(&db, &paths, &remote, third.id)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Removing the server's downloads deletes the folder.
+        service.remove_server(&db, &paths, server.id).await.unwrap();
+        assert!(db.list_downloads().await.unwrap().is_empty());
+        assert!(!paths.downloads().join(server.id.to_string()).exists());
+        let _ = server_db;
+    }
+
+    /// A server that stops before the size it announced leaves a copy
+    /// marked failed, never done; the bytes that arrived are kept and the
+    /// next try asks for the rest.
+    #[tokio::test]
+    async fn a_truncated_answer_fails_and_resumes_from_the_part() {
+        let film: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, ranges) = answers(vec![
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n".into(),
+                film[..1_000].to_vec(),
+                1,
+            ),
+            (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                     Content-Range: bytes 1000-{}/{}\r\nConnection: close\r\n\r\n",
+                    film.len() - 1_000,
+                    film.len() - 1,
+                    film.len()
+                ),
+                film[1_000..].to_vec(),
+                2,
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, paths, remote, d) = download_of(dir.path(), &url, None).await;
+        let service = DownloadService::default();
+
+        service.resume(&db, &paths, &remote, d.id).await.unwrap();
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "failed", "{:?}", d.error);
+        assert!(d.error.is_some(), "the failure is recorded");
+        let part = part_of(&paths.root().join(&d.path));
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 1_000);
+        assert!(!paths.root().join(&d.path).exists());
+
+        service.resume(&db, &paths, &remote, d.id).await.unwrap();
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "done", "{:?}", d.error);
+        assert_eq!(std::fs::read(paths.root().join(&d.path)).unwrap(), film);
+        assert_eq!(
+            ranges.lock().unwrap().as_slice(),
+            [None, Some("bytes=1000-".to_string())]
+        );
+    }
+
+    /// A chunked answer that ends without its last chunk is a protocol
+    /// error: failed, with the bytes that arrived kept.
+    #[tokio::test]
+    async fn a_stream_that_stops_without_its_last_chunk_fails() {
+        let body = vec![9u8; 500];
+        let raw = format!("{:x}\r\n", body.len()).into_bytes();
+        let mut chunked = raw;
+        chunked.extend_from_slice(&body);
+        chunked.extend_from_slice(b"\r\n");
+        // No `0\r\n\r\n` terminator: the connection closes mid-body.
+        let (url, _) = answers(vec![(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".into(),
+            chunked,
+            1,
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, paths, remote, d) = download_of(dir.path(), &url, None).await;
+        let service = DownloadService::default();
+
+        service.resume(&db, &paths, &remote, d.id).await.unwrap();
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "failed", "{:?}", d.error);
+        let part = part_of(&paths.root().join(&d.path));
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 500);
+        assert!(!paths.root().join(&d.path).exists());
+    }
+
+    /// A server that sends more than the range it announced is refused;
+    /// the announced range's bytes are kept.
+    #[tokio::test]
+    async fn a_body_larger_than_its_range_fails_and_keeps_the_part() {
+        let seed = vec![0xEEu8; 1_000];
+        let (url, _) = answers(vec![(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1500\r\n\
+             Content-Range: bytes 1000-1999/2000\r\nConnection: close\r\n\r\n"
+                .into(),
+            vec![7u8; 1_500],
+            3,
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, paths, remote, d) = download_of(dir.path(), &url, Some(&seed)).await;
+        let service = DownloadService::default();
+
+        service.resume(&db, &paths, &remote, d.id).await.unwrap();
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "failed", "{:?}", d.error);
+        assert!(d.error.as_deref().unwrap_or("").contains("more bytes"));
+        let part = part_of(&paths.root().join(&d.path));
+        let got = std::fs::read(&part).unwrap();
+        assert_eq!(
+            got.len(),
+            2_000,
+            "the announced range is kept, the rest not"
+        );
+        assert!(got[..1_000].iter().all(|b| *b == 0xEE));
+        assert!(!paths.root().join(&d.path).exists());
+    }
+
+    /// A body shorter than the range it answers is refused; the bytes
+    /// that did arrive are kept.
+    #[tokio::test]
+    async fn a_body_shorter_than_its_range_fails_and_keeps_the_part() {
+        let seed = vec![0xEEu8; 1_000];
+        let (url, _) = answers(vec![(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 500\r\n\
+             Content-Range: bytes 1000-1999/2000\r\nConnection: close\r\n\r\n"
+                .into(),
+            vec![7u8; 500],
+            1,
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, paths, remote, d) = download_of(dir.path(), &url, Some(&seed)).await;
+        let service = DownloadService::default();
+
+        service.resume(&db, &paths, &remote, d.id).await.unwrap();
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "failed", "{:?}", d.error);
+        let part = part_of(&paths.root().join(&d.path));
+        let got = std::fs::read(&part).unwrap();
+        assert_eq!(got.len(), 1_500);
+        assert!(got[..1_000].iter().all(|b| *b == 0xEE));
+        assert!(!paths.root().join(&d.path).exists());
+    }
+
+    /// A range that starts somewhere else than the byte asked for is
+    /// refused before the `.part` file is touched.
+    #[tokio::test]
+    async fn a_range_that_starts_elsewhere_fails_and_keeps_the_part() {
+        let seed = vec![0xEEu8; 1_000];
+        let (url, _) = answers(vec![(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1000\r\n\
+             Content-Range: bytes 0-999/2000\r\nConnection: close\r\n\r\n"
+                .into(),
+            vec![7u8; 1_000],
+            1,
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, paths, remote, d) = download_of(dir.path(), &url, Some(&seed)).await;
+        let service = DownloadService::default();
+
+        service.resume(&db, &paths, &remote, d.id).await.unwrap();
+        let d = finished(&db, d.id).await;
+        assert_eq!(d.status, "failed", "{:?}", d.error);
+        assert!(
+            d.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("instead of byte 1000"),
+            "{:?}",
+            d.error
+        );
+        let part = part_of(&paths.root().join(&d.path));
+        assert_eq!(std::fs::read(&part).unwrap(), seed);
+        assert!(!paths.root().join(&d.path).exists());
+    }
+
+    #[test]
+    fn playlists_are_read_safely() {
+        let text = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.000000,\nseg00000.ts\n#EXTINF:3.5,\nseg00001.ts\n#EXTINF:4,\n../library.db\n";
+        let (segments, complete) = parse_playlist(text);
+        assert_eq!(
+            segments,
+            vec![
+                ("seg00000.ts".to_string(), 4.0),
+                ("seg00001.ts".to_string(), 3.5)
+            ]
+        );
+        assert!(!complete);
+        let (_, complete) = parse_playlist(&format!("{text}#EXT-X-ENDLIST\n"));
+        assert!(complete);
+        assert_eq!(segment_name("https://elsewhere/x.ts"), None);
+    }
+
+    /// A smaller copy: the server encodes a 720p clip down to 240p and the
+    /// app remuxes the HLS stream into an MP4 file.
+    #[tokio::test]
+    async fn smaller_copies_are_transcoded_by_the_server() {
+        use kinora_core::LibraryKind;
+        use kinora_db::{FileRecord, ItemPlacement, StreamRecord};
+        use kinora_network::MemoryStore;
+        use kinora_server::{AppState, auth};
+        let have = |t: &str| {
+            std::process::Command::new(t)
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !have("ffmpeg") || !have("ffprobe") {
+            eprintln!("skipped: ffmpeg and ffprobe are needed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spaths = AppPaths::at(dir.path().join("server"));
+        spaths.ensure().unwrap();
+        let sdb = Database::open(&spaths.database()).await.unwrap();
+        let clip = dir.path().join("Clip.mkv");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1280x720:rate=24:duration=9",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=9"])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "48",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let lib = sdb
+            .create_library("Films", LibraryKind::Movies)
+            .await
+            .unwrap()
+            .id;
+        let file = sdb
+            .upsert_file(&FileRecord {
+                library_id: lib,
+                path: clip.to_str().unwrap().into(),
+                size_bytes: std::fs::metadata(&clip).unwrap().len() as i64,
+                modified_at: 1,
+                kind: "video".into(),
+                duration_ms: Some(9_000),
+                height: Some(720),
+                streams: vec![
+                    StreamRecord {
+                        stream_index: 0,
+                        kind: "video".into(),
+                        codec: Some("h264".into()),
+                        height: Some(720),
+                        ..Default::default()
+                    },
+                    StreamRecord {
+                        stream_index: 1,
+                        kind: "audio".into(),
+                        codec: Some("aac".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let item = sdb
+            .place_file(
+                lib,
+                file,
+                &ItemPlacement::Movie {
+                    title: "Clip".into(),
+                    year: None,
+                },
+            )
+            .await
+            .unwrap();
+        sdb.create_user("Ada", &auth::hash_password("ada password").unwrap(), false)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let state = Arc::new(AppState::new(sdb.clone(), spaths, 2));
+        tokio::spawn(kinora_server::serve(
+            state.clone(),
+            listener,
+            std::future::pending(),
+        ));
+
+        let paths = AppPaths::at(dir.path().join("app"));
+        paths.ensure().unwrap();
+        let db = Database::open(&paths.database()).await.unwrap();
+        let remote = RemoteService::with_store(Arc::new(MemoryStore::default()));
+        let server = remote
+            .add(&db, "Studio", &addr, "Ada", "ada password")
+            .await
+            .unwrap();
+        let service = DownloadService::default();
+        assert!(
+            service
+                .add(&db, &paths, &remote, server.id, item, Some(100))
+                .await
+                .is_err()
+        );
+        let d = service
+            .add(&db, &paths, &remote, server.id, item, Some(240))
+            .await
+            .unwrap();
+        assert_eq!(
+            d.path,
+            format!("downloads/{}/{item}-Clip-240p.mp4", server.id)
+        );
+        assert_eq!(d.max_height, Some(240));
+        let mut d = d;
+        for _ in 0..1200 {
+            d = db.get_download(d.id).await.unwrap();
+            if d.status != "downloading" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(d.status, "done", "{:?}", d.error);
+        assert_eq!(d.progress, Some(1.0));
+        let file = paths.root().join(&d.path);
+        assert_eq!(
+            d.size_bytes,
+            Some(std::fs::metadata(&file).unwrap().len() as i64)
+        );
+        let out = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,height:format=format_name,duration",
+                "-of",
+                "json",
+            ])
+            .arg(&file)
+            .output()
+            .await
+            .unwrap();
+        let probe: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            probe["format"]["format_name"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mp4"),
+            "{probe}"
+        );
+        let duration: f64 = probe["format"]["duration"]
+            .as_str()
+            .unwrap_or("0")
+            .parse()
+            .unwrap();
+        assert!((duration - 9.0).abs() < 1.0, "the whole clip: {duration}");
+        let streams = probe["streams"].as_array().unwrap();
+        assert!(
+            streams
+                .iter()
+                .any(|s| s["codec_type"] == "video" && s["height"] == 240),
+            "{probe}"
+        );
+        assert!(
+            streams.iter().any(|s| s["codec_type"] == "audio"),
+            "{probe}"
+        );
+        assert!(
+            state.transcoder.sessions().is_empty(),
+            "the server session was ended"
+        );
+
+        // Streaming at a set quality: the server transcodes from the resume
+        // point, and the player gets the playlist through the local proxy.
+        let location = format!("{}/api/items/{item}/stream", server.url);
+        remote
+            .set_stream_quality(&db, server.id, Some(240))
+            .await
+            .unwrap();
+        let source = remote
+            .player_source(&db, &location, 3.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(source.transcoded);
+        assert_eq!(source.duration, Some(9.0));
+        assert!(
+            source.url.starts_with("http://127.0.0.1:") && source.url.ends_with("/index.m3u8"),
+            "{}",
+            source.url
+        );
+        let playlist = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let rest = source.url.strip_prefix("http://").unwrap();
+            let (host, path) = rest.split_once('/').unwrap();
+            let mut s = tokio::net::TcpStream::connect(host).await.unwrap();
+            s.write_all(format!("GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(
+            playlist.starts_with("HTTP/1.1 200") && playlist.contains("seg00000.ts"),
+            "{playlist}"
+        );
+        let first = state.transcoder.sessions();
+        assert_eq!(first.len(), 1);
+        // The next item (here the same one again) ends the previous stream.
+        let again = remote
+            .player_source(&db, &location, 0.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(again.url, source.url);
+        let second = state.transcoder.sessions();
+        assert_eq!(second.len(), 1);
+        assert_ne!(first, second);
+        // Back to the original file: no transcoding, the stream ended.
+        remote
+            .set_stream_quality(&db, server.id, None)
+            .await
+            .unwrap();
+        let direct = remote
+            .player_source(&db, &location, 3.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!direct.transcoded && direct.url.ends_with(&format!("/items/{item}")));
+        assert!(state.transcoder.sessions().is_empty());
+    }
+
+    #[test]
+    fn names_and_extensions() {
+        assert_eq!(
+            safe_name("Heat: Director's Cut / 1995"),
+            "Heat_ Director_s Cut _ 1995"
+        );
+        assert_eq!(safe_name("..."), "item");
+        let detail = serde_json::json!({ "files": [{ "path": "Heat (1995).MP4" }] });
+        assert_eq!(extension_of(&detail), "mp4");
+        assert_eq!(extension_of(&serde_json::json!({})), "mkv");
+        let odd = serde_json::json!({ "files": [{ "path": "a.b/c" }] });
+        assert_eq!(extension_of(&odd), "mkv");
+        let ep = serde_json::json!({ "kind": "episode", "parentTitle": "Northbound", "seasonNumber": 1, "episodeNumber": 2 });
+        assert_eq!(subtitle_of(&ep).as_deref(), Some("Northbound · S01E02"));
+        assert_eq!(
+            subtitle_of(&serde_json::json!({ "kind": "movie", "year": 1995 })).as_deref(),
+            Some("1995")
+        );
+    }
+}

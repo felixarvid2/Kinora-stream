@@ -1,0 +1,149 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router";
+import { Search as SearchIcon } from "lucide-react";
+import { Button, EmptyState, ErrorState, PageHeader, Section } from "@/components/ui";
+import { MediaGrid } from "@/components/Media";
+import { backend } from "@/services/backend";
+import type { ItemKind, ItemSummary } from "@/types/api";
+import { usePlayItem } from "@/hooks/usePlayItem";
+import { useScans } from "@/stores/scans";
+import { toast } from "@/stores/toasts";
+import { msg, t, tn } from "@/i18n";
+
+/** Results shown per group at first; "Show more" adds another page. */
+const PER_KIND = 24;
+
+const GROUPS: { title: string; kinds: ItemKind[] }[] = [
+  { title: msg("Movies"), kinds: ["movie", "video"] },
+  { title: msg("TV shows"), kinds: ["show"] },
+  { title: msg("Episodes"), kinds: ["episode"] },
+  { title: msg("Artists"), kinds: ["artist"] },
+  { title: msg("Albums"), kinds: ["album"] },
+  { title: msg("Tracks"), kinds: ["track"] },
+];
+
+interface Results {
+  q: string;
+  items: ItemSummary[];
+  counts: Partial<Record<ItemKind, number>>;
+  /** Pages of "Show more" loaded for each group. */
+  pages: Record<string, number>;
+}
+
+function countsByKind(counts: { kind: ItemKind; total: number }[]): Partial<Record<ItemKind, number>> {
+  const out: Partial<Record<ItemKind, number>> = {};
+  for (const c of counts) out[c.kind] = c.total;
+  return out;
+}
+
+export function SearchPage() {
+  const [params] = useSearchParams();
+  const q = (params.get("q") ?? "").trim();
+  const [results, setResults] = useState<Results | null>(null);
+  const [failed, setFailed] = useState<{ q: string; error: Error } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [loadingMore, setLoadingMore] = useState<string | null>(null);
+  const revision = useScans((s) => s.revision);
+  const play = usePlayItem();
+  useEffect(() => {
+    if (!q) return;
+    let stale = false;
+    // The first page holds the best PER_KIND of every kind; the counts
+    // say how many match in all.
+    void backend
+      .searchPage({ text: q, limit: PER_KIND })
+      .then((r) => {
+        if (stale) return;
+        setFailed(null);
+        setResults({ q, items: r.items, counts: countsByKind(r.counts), pages: {} });
+      })
+      .catch((error: Error) => !stale && setFailed({ q, error }));
+    return () => {
+      stale = true;
+    };
+  }, [q, revision, attempt]);
+
+  // The next page of one group. All of the group's kinds hold the same
+  // number of pages, so their page number gives the offset for each of them.
+  async function loadMore(title: string, kinds: ItemKind[], pages: number) {
+    setLoadingMore(title);
+    try {
+      const r = await backend.searchPage({ text: q, kinds, limit: PER_KIND, offset: (pages + 1) * PER_KIND });
+      setResults((prev) =>
+        prev?.q === q
+          ? {
+              ...prev,
+              items: [...prev.items, ...r.items],
+              counts: { ...prev.counts, ...countsByKind(r.counts) },
+              pages: { ...prev.pages, [title]: pages + 1 },
+            }
+          : prev,
+      );
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setLoadingMore(null);
+    }
+  }
+
+  const current = results?.q === q ? results : null;
+  const items = current?.items ?? [];
+  const counts = current?.counts ?? {};
+  const total = Object.values(counts).reduce((a, b) => a + (b ?? 0), 0);
+  // Groups in the order of their best result, so the closest match is on top.
+  const groups = GROUPS.map((g) => ({
+    ...g,
+    items: items.filter((i) => g.kinds.includes(i.kind)),
+    count: g.kinds.reduce((n, k) => n + (counts[k] ?? 0), 0),
+    page: current?.pages[g.title] ?? 0,
+  }))
+    .filter((g) => g.items.length || g.count > 0)
+    .sort((a, b) => items.indexOf(a.items[0]!) - items.indexOf(b.items[0]!));
+  return (
+    <>
+      <PageHeader
+        title={q ? t("Results for “{q}”", { q }) : t("Search")}
+        subtitle={current ? tn(total, "{n} match across your libraries", "{n} matches across your libraries") : undefined}
+      />
+      {!q && (
+        <EmptyState icon={SearchIcon} title={t("Search your libraries")}>
+          {t("Type in the search box at the top of the sidebar.")}{" "}
+          {t("Press {slash} or {ctrlK} to jump there from anywhere.")
+            .split(/(\{\w+\})/)
+            .map((part, i) =>
+              part === "{slash}" || part === "{ctrlK}" ? (
+                <kbd key={i} className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">{part === "{slash}" ? "/" : "Ctrl K"}</kbd>
+              ) : (
+                part
+              ),
+            )}
+        </EmptyState>
+      )}
+      {q && failed?.q === q && <ErrorState error={failed.error} onRetry={() => setAttempt((n) => n + 1)} />}
+      {q && current && items.length === 0 && (
+        <EmptyState icon={SearchIcon} title={t("Nothing found")}>
+          {t("No titles or descriptions match “{q}”. Search looks at every library, but not at files that are not in one.", { q })}
+        </EmptyState>
+      )}
+      {groups.map((g) => (
+        <Section
+          key={g.title}
+          title={t(g.title)}
+          action={
+            g.count > g.items.length ? (
+              <Button
+                variant="ghost"
+                disabled={loadingMore === g.title}
+                onClick={() => void loadMore(g.title, g.kinds, g.page)}
+              >
+                {loadingMore === g.title ? t("Loading…") : t("Show more")}
+              </Button>
+            ) : undefined
+          }
+        >
+          <MediaGrid items={g.items} onPlay={(i) => void play(i)} />
+        </Section>
+      ))}
+    </>
+  );
+}

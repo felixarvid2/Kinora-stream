@@ -1,0 +1,469 @@
+# Kinora user guide
+
+*[Den här guiden på svenska](USER_GUIDE.sv.md)*
+
+This guide is for people who use Kinora. For building it from source see the
+[README](../README.md); for writing plugins see [PLUGINS.md](PLUGINS.md).
+
+Kinora is in early development. Everything described here exists and has
+been tested; where something has only been tried in a limited way, the guide
+says so.
+
+![Kinora's home page: continue watching, next up and recently added films](images/home.webp)
+
+*The screenshots in this guide show the sample library of the browser
+preview (invented titles, generated title cards); the application looks the
+same with your own files.*
+
+## Installing
+
+**Windows (64-bit):** a setup program with everything Kinora needs inside,
+libmpv and ffmpeg included. Download the file that ends in `x64-setup.exe` from
+the [releases](https://github.com/felixarvid2/Kinora/releases) and run it. It
+installs Kinora for your own account, without administrator
+rights. Windows warns that the publisher is unknown, because the program is
+not signed: choose **More info → Run anyway**. Remove it like any other app,
+under Settings → Apps in Windows. There is no automatic update yet.
+
+**Android 8 or later (phones, tablets and TVs):** an app as an `.apk` file, with
+libmpv and ffmpeg inside. Open the
+[releases](https://github.com/felixarvid2/Kinora/releases) on the phone and
+download the file that ends in `arm64.apk` (`x86_64.apk` is for Chromebooks and
+emulators with an Intel or AMD processor). Android asks whether the browser may
+install apps, because this one does not come from a store. Install a new version
+over the old one, and the library stays; there is no automatic update yet. What
+is different on a phone is under [Kinora on Android](#kinora-on-android), and
+how to install it on a TV under [On a TV](#on-a-tv).
+
+**Ubuntu 24.04 and other Debian-based systems:** a `.deb` package. Build it
+from the source folder, then install it with apt, which also installs libmpv
+and ffmpeg:
+
+```bash
+npm install
+npx tauri build --bundles deb
+sudo apt install ./target/release/bundle/deb/Kinora_0.1.0_amd64.deb
+```
+
+Kinora then appears in the application menu (or run `kinora`). Every build
+of the repository also makes this package (Actions → the run → Artifacts →
+`kinora-linux-amd64-deb`); unzip it and install the `.deb` the same way. The
+package is not signed, and there is no automatic update yet.
+
+Elsewhere Kinora is built from source: the
+[README](../README.md#1-install-the-dependencies) lists what each system needs
+(libmpv and ffmpeg, plus the usual build tools) and the commands to build
+and start it.
+
+- **Linux** is where the whole application is built and tested, including
+  the installed `.deb` (Ubuntu 24.04).
+- **Windows:** the setup program is installed and used by an automatic test,
+  which scans a folder and plays a film. That machine has no sound and no
+  graphics card, and Kinora has not been tried on ordinary computers yet.
+- **macOS:** every part except playback (which needs libmpv) is compiled and
+  tested there by CI. The application itself has not yet been run there.
+
+## Playing something straight away
+
+- **A file:** press **Ctrl+O**, or start Kinora with a file
+  (`kinora /path/to/film.mkv`).
+- **A stream:** paste an `http(s)://` or HLS address into **Stream URL** on the
+  **Network** page.
+
+Video plays in its own player window (mpv). On Linux under X11 you can show
+it inside Kinora instead, on the **Now playing** page (Settings → Playback →
+Video display → Embedded, experimental). The **Now playing** page and the bar at
+the bottom of the main window control it. The controls cover:
+
+- **Basics:** pause, seek, frame steps, speed (0.1–8×) and volume (up to 150 %).
+- **Tracks:** audio and subtitle tracks, external subtitle files (up to 32 beside
+  a video, by name and language), and subtitle and audio delay.
+- **Navigation:** chapters, A–B repeat, screenshots (saved in the
+  `screenshots` folder), aspect ratio, fullscreen and always on top.
+- **Picture:** brightness, contrast, saturation, gamma and hue.
+
+Kinora remembers where you stopped, with the tracks and delays you chose, and
+continues from there next time; unfinished items are listed under *Continue
+watching* on the home page. Once you pass the *watched* threshold (90 % by
+default, Settings → Playback) the item counts as watched.
+
+### Cast to Chromecast (experimental)
+
+1. Connect your phone or computer and Chromecast to the same local network.
+2. Start the movie in Kinora. For Internet Archive titles, choose **BitTorrent**
+   or **HTTPS** in **Streams**. Prefer MP4 with H.264 video and AAC audio.
+3. Select a track under **Subtitles** and check its timing. You can use
+   **Find subtitles…** or open an SRT file.
+4. On **Now playing**, choose **Cast to Chromecast**, check the subtitle
+   track shown and select your TV. If discovery fails, enter the Chromecast's
+   local IPv4 address.
+
+Keep Kinora running. Allow incoming traffic from your TV through the firewall.
+Use a trusted network since the TV fetches the movie and selected WebVTT track
+over HTTP. Guest networks that isolate devices will prevent this.
+
+Pause, seek and adjust volume in Kinora. **Stop casting** leaves local playback
+paused at the TV's position. To change tracks, stop casting, select the track
+and cast again. Use receiver-compatible media such as MP4 or WebM. Kinora
+does not transcode video or convert bitmap subtitles. If extracting embedded
+text from a torrent times out, select an external subtitle file.
+
+### Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| Space or K | Play / pause |
+| ← / → | Back / forward by the seek step (10 s by default) |
+| J / L | Back / forward 60 seconds |
+| ↑ / ↓ | Volume up / down |
+| M | Mute |
+| [ / ] | Slower / faster; Backspace for normal speed |
+| , / . | Previous / next frame |
+| Page Up / Page Down | Previous / next chapter |
+| P / N | Previous (or restart) / next in the queue |
+| B | A–B repeat: set A, set B, clear |
+| S | Screenshot |
+| F | Fullscreen |
+| Ctrl+O | Open a file |
+| / or Ctrl+K | Search every library |
+
+The full list is under **Settings → Shortcuts**.
+
+## Kinora on Android
+
+The app is Kinora itself, not a remote control: it plays files on the phone,
+builds libraries from them, and reaches network shares and Kinora servers. The
+pages are the same as on a computer. The bar at the bottom leads to the most
+used ones, and **More** to the others.
+
+- **Your files:** the first time you choose a file or a folder, Kinora asks for
+  access to all files. A library needs it, to find the subtitles and artwork
+  beside a film. Shares, servers and files opened from other apps work without
+  it.
+- **Watching:** a film fills the screen and turns it to the side. Touch the film
+  for the controls; touch twice on the left or right side to skip 10 seconds.
+  The film pauses when you leave the app or turn off the screen.
+- **Music** goes on with the app away and the screen off. The notification, the
+  lock screen and the buttons of a headset control it. It gives way to calls.
+- **From other apps:** choose Kinora under *Open with* for a film or a song in a
+  file manager.
+- **Screenshots** are saved among the phone's pictures, in `Pictures/Kinora`.
+- **"Kinora needs a newer Android System WebView":** the part of Android that
+  shows the pages is too old. Update *Android System WebView* and *Chrome* in
+  the Play Store, then open Kinora again.
+
+Shortcuts, the choice of video window and *always on top* are for computers
+only, and there is no picture in picture. ffmpeg on the phone cannot read AV1,
+so such films play but get no thumbnail.
+
+### On a TV
+
+On Android TV and Google TV the same app is used with the remote control.
+
+- **Installing:** put the file that ends in `arm64.apk` on the TV, for example
+  with a USB stick, and open it with a file manager there. If Android says that
+  the app does not work on the TV, take the one that ends in `arm32.apk`: many
+  TVs and boxes run a 32-bit Android.
+- **Moving about:** the arrows move the orange frame, OK chooses, and Back goes
+  back. Left from the page leads to the menu.
+- **Watching:** left and right skip 10 seconds, OK pauses, and up or down leads
+  to the buttons, such as subtitles. The remote's own play, pause, forward and
+  rewind buttons work too.
+- **Your files:** when Kinora asks for access to all files, Android may show a
+  list of apps: turn on the switch for Kinora, then press Back.
+
+## Building a library
+
+1. **Settings → Libraries → Add a library.** Choose a type: movies, TV shows,
+   anime, music, home videos or other. Then add one or more folders.
+2. Kinora scans the folders. It reads each file's details with ffprobe, works
+   out titles, years, seasons and episodes (or artists, albums and tracks),
+   and makes thumbnails. Your files are never changed.
+3. New and changed files are picked up automatically while Kinora runs. That
+   is the *watch folders* setting under Settings → Libraries. You can also
+   press **Scan** on a library page, or turn on a scan at every start.
+
+Name files the usual way: `Film Title (2019).mkv`, `Show/Season 01/Show
+S01E02.mkv`, `Artist/Album/01 Track.flac`. Artwork beside the files is used
+before anything downloaded, for example `poster.jpg`, `folder.jpg`,
+`cover.jpg`, `fanart.jpg`, `<file>-poster.jpg` or `season01-poster.jpg`. So
+are Kodi `.nfo` files (`movie.nfo`, `tvshow.nfo`, `album.nfo` and the like).
+An image must be a real JPEG, PNG or WebP file of at most 32 MiB; an empty
+file, a text file or a folder with an image's name is ignored, and so is one
+of the files past the first 5 000 in a folder.
+A year in a title is kept as part of it: `2001 A Space Odyssey (1968)` is the 1968
+film, and `1917` or `2012` is a title, not a year. A part before the year is
+part of the title too: `Dune Part Two (2024)` is a film of its own, while
+`Film (2000) part1` and `part2` are one film in two files.
+
+Links inside a library folder are followed only when they point inside that
+same folder, and each file or folder is used once. A link that points outside
+the folder, loops back on itself, is broken, or leads more than 64 folders
+deep is skipped: the scan does not read it, and the last scan's **details**
+lists its path and the reason. A link to a file inside the folder is the same
+item as the file itself, not a second copy.
+
+### Metadata and artwork
+
+After each scan Kinora looks items up online. It only accepts a match it is
+confident about.
+
+- **TV shows** come from TVmaze and **music** from MusicBrainz. Neither needs
+  an account.
+- **Films** need a free TMDB API key, entered under **Settings → Metadata**.
+  Without one, films keep the names from their files, unless a metadata
+  plugin finds them (see Plugins below).
+- You can turn online lookups off entirely in the same place.
+
+An answer Kinora cannot read, an error from the service, or a service that is
+too slow to answer all say nothing about the item: it stays "not matched" and
+the next scan (or **Refresh metadata**) tries it again, while the other items
+are matched in the same run. Kinora waits and asks again (up to twice) when a
+service answers "too many requests" or fails, and pauses requests to that one
+service meanwhile. A match you picked is never replaced. A service never stores
+more than 100 credits or 20 genres for one item, and cuts a title, description
+or name at 4 096 characters.
+
+If a match is wrong, open the item and use:
+
+- **Fix match**: search and pick the right entry. Your choice is kept, also
+  when you refresh.
+- **Refresh metadata**: fetch the details again.
+- **Edit details**: change a title, year, description and so on. Fields you
+  edit are locked, so lookups never overwrite them.
+- **Choose artwork**: pick another poster or backdrop, or an image file.
+  Reset goes back to the automatic one.
+- **Merge a duplicate into this**, **Split into its own item**, and moving an
+  episode, for items Kinora grouped wrongly. Corrections survive rescans.
+
+### Browsing
+
+Library pages have:
+
+- sorting by title, date added, year, rating or last played;
+- filters for unwatched, favourites, 4K and genre;
+- a search box.
+
+Large libraries load as you scroll. The count at the top is always the full
+number. The search box in the sidebar (**/** or **Ctrl+K**) searches every
+library at once. It shows the best 24 films, shows, episodes and so on and
+says how many match in all; **Show more** adds the next 24 of a group. The
+search box on a library page lists every match. Search ignores case and
+accents, also for letters such as `ø`, `æ`, `ß`
+and `ł` that are letters of their own: `soren` finds *Søren*, `strasse` finds
+*Straße* and `lodz` finds *Łódź*.
+
+Item pages show the cast and crew; a name leads to everything that person is
+in. An item with several files (a 4K and a 1080p copy, for example) lists
+each version, and you can choose which one plays.
+
+![A movie library: search, sort, genre and filter controls above a grid of films](images/movies.webp)
+
+![A film's page: details, actions, cast and crew, and the file with its streams](images/film.webp)
+
+## Collections, playlists and the queue
+
+- **Collections** are hand-picked, or *smart* collections defined by rules
+  (kind, genre, years, unwatched, favourites, 4K). Film series from TMDB or
+  NFO movie sets appear by themselves. A smart collection or playlist shows
+  and plays at most 1000 items; its page says so when more match. When rules
+  cannot be meant (no rule at all, a first year after the last, a limit above
+  1000), the dialog says what is wrong and nothing is saved.
+- **Playlists** can mix library items with loose files and stream addresses.
+  They can also be smart, and you can import and export them as M3U/M3U8.
+  An exported playlist can be imported again on the same computer, also with
+  files on a network share as long as they are still in your library.
+- **The queue:** playing an episode queues the rest of the show, and playing
+  a track queues the rest of the album. Use *Play next* and *Add to queue* to
+  change it, reorder or shuffle it, or repeat one item or the whole queue.
+
+## Network shares
+
+On the **Network** page, add a saved location. It can be an SMB share (from a
+NAS, Windows or Samba) or a WebDAV folder (Nextcloud or another web folder).
+
+- **Test connection** checks the details before you save them.
+- Passwords are kept in the system keychain, never in Kinora's database.
+- You can browse and play files without mounting the share.
+- **Add to library** makes a folder on a share part of a library. It is
+  rescanned on a schedule (hourly by default, Settings → Libraries), because
+  shares do not report changes.
+
+Media servers on your network that speak DLNA/UPnP are listed there as well.
+You can browse and play them, but not add them to a library.
+
+Tested with Samba 4, WsgiDAV and minidlna on Linux; not yet with a Windows
+or NAS share. WebDAV supports only basic authentication, so use `https://`
+outside a trusted home network.
+
+## Kinora on other devices: the media server
+
+`kinora-server` serves your library to other computers. It is managed from
+the command line on the computer that holds the library:
+
+```bash
+kinora-server add-user Ada --admin    # asks for a password (8+ characters)
+kinora-server                          # serves http://127.0.0.1:8686
+```
+
+On another computer, open Kinora and choose **Network → Kinora servers → Add
+server**. Enter the server's address and the account. From there you can:
+
+- browse the server's libraries and play from it, either directly or at a
+  lower quality for slow connections;
+- download copies for offline viewing (**Downloads**). Progress goes back to
+  the server.
+
+The server listens only on the computer it runs on until you start it with
+`--allow-lan --bind 0.0.0.0:8686`. It refuses to do that until an
+administrator with a password exists. It does not use HTTPS: keep it on
+your home network and never forward its port to the internet. The last
+administrator cannot be deleted, so the server always has someone who can
+manage it. Other commands: `set-password`, `delete-user`, `list-users`.
+The routes it answers are documented in [SERVER_API.md](SERVER_API.md), for
+scripts and other clients.
+
+The server can also run on its own, for instance on a **Raspberry Pi** with
+a USB disk or a mounted NAS share: it then manages and scans its libraries
+itself (`add-library`, `scan`, `serve --scan-every 60`), looks up titles,
+descriptions and artwork online (`match`, `serve --scan-every 60 --match`;
+shows through TVmaze, films only with your own TMDB key) and runs as a
+service. `--hw-encoder auto` lets a server encode with the graphics hardware
+where it works (it falls back to the processor otherwise). [RASPBERRY_PI.md](RASPBERRY_PI.md) walks through it.
+
+## Plugins
+
+Plugins add features without changing Kinora itself. Today they can be
+*metadata plugins*: they find titles, years, descriptions, genres and posters
+from sources Kinora does not know. Their results are offered in **Fix
+match**, and they are asked during automatic matching when Kinora's own
+sources find nothing. *Subtitle plugins* find subtitles for what is
+playing: choose **Find subtitles…** in the player's subtitle menu, check the
+title, and load one of the results. A subtitle you load is remembered and
+loaded again the next time that file plays. *Item action plugins* add
+actions to the **Plugin actions** menu on a title's page. An action can show
+you a message or suggest a web page: Kinora shows the address first and
+opens it in your browser only if you choose **Open link**.
+
+**Open Streams** comes with Kinora: open **Streams** (on a phone or TV: **More
+→ Streams**) and choose **Install**. It runs inside the app, without a server,
+a computer or a terminal. It sends requests to the Internet Archive, torrent
+sites and the pages you add, and with BitTorrent others who share the same file
+can see your IP address. When a torrent holds several films, only the one you
+choose is downloaded.
+
+To install another plugin, open **Plugins → Install plugin…** and choose its
+folder. The dialog shows what the plugin is and which web addresses it wants
+to contact.
+
+- **Nothing is allowed until you tick it.**
+- A plugin cannot read or write your files at all.
+- It can only contact the hosts you allowed.
+- Every call it makes has time, memory and request limits.
+
+You can turn a plugin off or remove it on the same page.
+
+## Settings
+
+**Settings**, at the bottom of the sidebar, has eight tabs. A change is saved
+at once.
+
+### Interface
+
+- **Language:** English or Swedish (svenska). The whole interface changes
+  at once; titles and descriptions of your media stay as they are.
+- **Theme:** dark, light, or following the system.
+- **Poster size.**
+- **Reduce motion:** turns animations off. Kinora also follows the system's
+  reduced-motion setting.
+
+### Playback
+
+- **Hardware decoding:** automatic by default; turn it off if a film shows
+  the wrong colours or stutters.
+- **Video display:** the player's own window, or embedded on the **Now playing**
+  page (experimental).
+- **Volume**, **Seek step** (for the arrow keys) and **Preferred audio
+  languages**.
+- **Resume after** and **Mark watched at:** how much of a file must have
+  played, in per cent.
+
+### Subtitles
+
+- **Preferred languages**, and whether Kinora selects subtitles by itself when
+  a file starts.
+- **Size**, **Font** and **Colours**. They apply from the next file you open.
+
+### Libraries
+
+- **Watch folders**, **Scan at start-up**, **Generate thumbnails** and
+  **Rescan network folders**.
+- Add a library, add or remove its folders, scan it, or remove it. Removing a
+  library never touches your files. It also removes the resume points and
+  favourites of what was in it; your watch history is kept.
+
+### Metadata
+
+- **Look up metadata online:** off keeps Kinora completely offline.
+- **Language** of titles and descriptions, such as `en-US` or `sv-SE`.
+- **TMDB API key**, needed for films (see
+  [Metadata and artwork](#metadata-and-artwork)).
+
+### Shortcuts
+
+Every key Kinora reacts to. The keys cannot be changed yet.
+
+### Data & backup
+
+Where your data is, backups and the export of your watch history: see
+[Your data](#your-data).
+
+### About
+
+The version, the licence and where the metadata comes from.
+
+## Your data
+
+Everything Kinora knows is in one folder, which you can move with the
+`KINORA_DATA_DIR` environment variable:
+
+| System | Default folder |
+| --- | --- |
+| Linux | `~/.local/share/kinora` |
+| macOS | `~/Library/Application Support/app.Kinora.Kinora` |
+| Windows | `%APPDATA%\Kinora\Kinora\data` |
+
+The `cache` folder can be deleted at any time; it is rebuilt.
+
+Under **Settings → Data & backup** you can:
+
+- **Back up** the library database and check that a backup is intact.
+- **Restore** a backup. It is checked first and applied the next time Kinora
+  starts. The library it replaces is kept in the `backups` folder.
+- **Export** your watch history as CSV or JSON. The CSV has one row per
+  session with the columns `started`, `ended`, `title`, `location`,
+  `position_seconds`, `duration_seconds` and `completed`: times in UTC,
+  seconds with one decimal and empty when unknown, and `completed` as
+  `true` or `false`. A comma, quote or line break in a title or a path
+  stays in its cell. A value a spreadsheet would run as a formula (one
+  starting with `=`, `+`, `-` or `@`, also after spaces, or starting with a
+  tab or a line break) is written with a leading `'`, so the sheet shows it
+  as text; that apostrophe is part of the cell. The JSON file holds the same
+  rows and any JSON reader can read it.
+
+## When something goes wrong
+
+- **Logs** are written to the `logs` folder, one file per day. Start Kinora
+  with `RUST_LOG=info,kinora=debug` for more detail.
+- **A film keeps its file name:** add a TMDB key (Settings → Metadata), use
+  Fix match, or check that online lookups are on.
+- **Items on a network share show as missing:** the share was offline at
+  the last rescan. They stay in the library and come back at the next rescan
+  once the share is reachable. Test connection on the Network page shows why
+  it cannot be reached.
+- **Kinora takes half a minute to open (Linux):** on a window manager
+  without a desktop portal backend (i3, sway and the like),
+  `xdg-desktop-portal` can be started but never answers, and GTK waits for
+  it at start, as it does for every GTK application. Install a backend
+  (`xdg-desktop-portal-gtk`, or `-wlr` for sway) or remove
+  `xdg-desktop-portal`.

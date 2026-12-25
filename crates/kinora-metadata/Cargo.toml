@@ -1,0 +1,28 @@
+[package]
+name = "kinora-metadata"
+description = "Online metadata providers (TMDB, TVmaze, MusicBrainz, Cover Art Archive) and matching for Kinora"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kinora-core.workspace = true
+kinora-db.workspace = true
+# native-tls uses the operating system's TLS and trust store (SChannel,
+# Security.framework, OpenSSL), so corporate proxies and custom CAs work.
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "system-proxy"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+# The acceptance test identifies correctly named files the same way a scan
+# does before matching them. This is a workspace crate, not a new dependency.
+kinora-media.workspace = true
+tempfile.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

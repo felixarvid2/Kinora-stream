@@ -1,0 +1,47 @@
+[package]
+name = "kinora-server"
+description = "Kinora's media server: accounts, a REST API for browsing, progress and direct play over the shared library database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "kinora_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kinora-server"
+path = "src/main.rs"
+
+[dependencies]
+kinora-core.workspace = true
+kinora-db.workspace = true
+kinora-media.workspace = true
+kinora-network.workspace = true
+kinora-library.workspace = true
+kinora-metadata.workspace = true
+anyhow.workspace = true
+argon2 = { version = "0.5", features = ["std"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tower-log", "tracing"] }
+base64 = "0.22"
+getrandom = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "server-graceful"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+rpassword = "7"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "process", "sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "set-header", "timeout", "trace"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
+sqlx.workspace = true
